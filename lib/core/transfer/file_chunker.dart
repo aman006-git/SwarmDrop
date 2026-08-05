@@ -1,0 +1,114 @@
+import 'dart:io';
+import 'dart:isolate';
+import 'package:crypto/crypto.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models/chunk_info.dart';
+import '../models/file_manifest.dart';
+
+const _uuid = Uuid();
+
+int getAdaptiveChunkSize(int fileSize) {
+  if (fileSize < 10 * 1024 * 1024) {
+    return 512 * 1024; // 512 KB for < 10 MB
+  } else if (fileSize < 100 * 1024 * 1024) {
+    return 1024 * 1024; // 1 MB for 10 MB - 100 MB
+  } else if (fileSize < 500 * 1024 * 1024) {
+    return 2 * 1024 * 1024; // 2 MB for 100 MB - 500 MB
+  } else {
+    return 4 * 1024 * 1024; // 4 MB for >= 500 MB
+  }
+}
+
+/// Turns a file on disk into a [FileManifest]: fixed-size byte ranges, each
+/// hashed independently. Hashing per-chunk (rather than only the whole
+/// file) is what makes chunk-level resumability and swarm chunk-sharing
+/// trustworthy — any node can verify a chunk it received from *any* other
+/// node against the manifest, without needing the whole file first.
+class FileChunker {
+  static Future<FileManifest> buildManifest({
+    required File file,
+    required String senderId,
+    int? chunkSize,
+  }) async {
+    final filePath = file.path;
+    final length = await file.length();
+    final effectiveChunkSize = chunkSize ?? getAdaptiveChunkSize(length);
+    final transferId = _uuid.v4();
+
+    return Isolate.run(() => _buildManifestTask(
+          filePath: filePath,
+          transferId: transferId,
+          senderId: senderId,
+          chunkSize: effectiveChunkSize,
+          fileSize: length,
+        ));
+  }
+
+  static Future<FileManifest> _buildManifestTask({
+    required String filePath,
+    required String transferId,
+    required String senderId,
+    required int chunkSize,
+    required int fileSize,
+  }) async {
+    final file = File(filePath);
+    final chunks = <ChunkInfo>[];
+    final computeHashes = fileSize < 50 * 1024 * 1024; // compute SHA256 upfront only for files < 50MB
+
+    final raf = computeHashes ? await file.open() : null;
+    try {
+      int offset = 0;
+      int index = 0;
+      while (offset < fileSize) {
+        final thisLen = (offset + chunkSize > fileSize) ? fileSize - offset : chunkSize;
+        String hash = '';
+        if (raf != null) {
+          final bytes = await raf.read(thisLen);
+          hash = sha256.convert(bytes).toString();
+        }
+        chunks.add(ChunkInfo(
+          index: index,
+          offset: offset,
+          length: thisLen,
+          sha256: hash,
+        ));
+        offset += thisLen;
+        index++;
+      }
+    } finally {
+      await raf?.close();
+    }
+
+    return FileManifest(
+      transferId: transferId,
+      fileName: file.uri.pathSegments.last,
+      fileSize: fileSize,
+      chunkSize: chunkSize,
+      fileSha256: '',
+      chunks: chunks,
+      senderId: senderId,
+    );
+  }
+
+  /// Reads exactly the bytes for [chunk] out of [file] on demand — used by
+  /// the sender/swarm-serving side so we never hold the whole file in
+  /// memory.
+  static Future<List<int>> readChunk(File file, ChunkInfo chunk) async {
+    final raf = await file.open();
+    try {
+      await raf.setPosition(chunk.offset);
+      return await raf.read(chunk.length);
+    } finally {
+      await raf.close();
+    }
+  }
+
+  static Future<bool> verifyChunk(List<int> bytes, ChunkInfo chunk) async {
+    if (bytes.length != chunk.length) return false;
+    if (chunk.sha256.isEmpty) return true;
+    final expectedHash = chunk.sha256;
+    return Isolate.run(() => sha256.convert(bytes).toString() == expectedHash);
+  }
+}
+

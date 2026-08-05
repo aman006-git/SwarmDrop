@@ -1,0 +1,45 @@
+enum DevicePlatform { windows, android, unknown }
+
+/// A discovered device on the LAN, or a swarm member relayed to us via
+/// peer-exchange during an active transfer.
+class PeerInfo {
+  final String deviceId;
+  final String deviceName;
+  final DevicePlatform platform;
+  final String ip;
+  final int tcpPort;
+  DateTime lastSeen;
+
+  PeerInfo({
+    required this.deviceId,
+    required this.deviceName,
+    required this.platform,
+    required this.ip,
+    required this.tcpPort,
+    DateTime? lastSeen,
+  }) : lastSeen = lastSeen ?? DateTime.now();
+
+  bool get isStale =>
+      DateTime.now().difference(lastSeen) > const Duration(seconds: 15);
+
+  Map<String, dynamic> toJson() => {
+        'deviceId': deviceId,
+        'deviceName': deviceName,
+        'platform': platform.name,
+        'ip': ip,
+        'tcpPort': tcpPort,
+      };
+
+  factory PeerInfo.fromJson(Map<String, dynamic> json, {String? ipOverride}) {
+    return PeerInfo(
+      deviceId: json['deviceId'] as String,
+      deviceName: json['deviceName'] as String,
+      platform: DevicePlatform.values.firstWhere(
+        (p) => p.name == json['platform'],
+        orElse: () => DevicePlatform.unknown,
+      ),
+      ip: ipOverride ?? json['ip'] as String,
+      tcpPort: json['tcpPort'] as int,
+    );
+  }
+}
