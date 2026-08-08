@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -107,18 +108,19 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         return false;
       },
       onPairResponseReceived: (remoteId, accepted) {
-        peerConnectionStatus[remoteId] = accepted
-            ? PeerConnectionState.connected
-            : PeerConnectionState.failed;
         if (accepted) {
+          _clearFailedTimer(remoteId);
+          peerConnectionStatus[remoteId] = PeerConnectionState.connected;
           allowedReceivePeerIds.add(remoteId);
         } else {
+          _markPeerFailed(remoteId);
           activePeerConnections.remove(remoteId)?.close();
         }
         _discovery?.refreshPeer(remoteId);
         notifyListeners();
       },
       onPeerDisconnected: (remoteId) {
+        _clearFailedTimer(remoteId);
         peerConnectionStatus[remoteId] = PeerConnectionState.idle;
         activePeerConnections.remove(remoteId)?.close();
         allowedReceivePeerIds.remove(remoteId);
@@ -252,8 +254,30 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  final Map<String, Timer> _failedStatusTimers = {};
+
+  void _markPeerFailed(String deviceId) {
+    _failedStatusTimers.remove(deviceId)?.cancel();
+    peerConnectionStatus[deviceId] = PeerConnectionState.failed;
+    _discovery?.refreshPeer(deviceId);
+    notifyListeners();
+    _failedStatusTimers[deviceId] = Timer(const Duration(seconds: 3), () {
+      _failedStatusTimers.remove(deviceId);
+      if (peerConnectionStatus[deviceId] == PeerConnectionState.failed) {
+        peerConnectionStatus[deviceId] = PeerConnectionState.idle;
+        _discovery?.refreshPeer(deviceId);
+        notifyListeners();
+      }
+    });
+  }
+
+  void _clearFailedTimer(String deviceId) {
+    _failedStatusTimers.remove(deviceId)?.cancel();
+  }
+
   /// Requests a paired TCP connection with security prompt on [peer].
   Future<void> requestPairing(PeerInfo peer) async {
+    _clearFailedTimer(peer.deviceId);
     peerConnectionStatus[peer.deviceId] = PeerConnectionState.connecting;
     notifyListeners();
     try {
@@ -266,14 +290,14 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         'platform': platform.name,
       });
     } catch (e) {
-      peerConnectionStatus[peer.deviceId] = PeerConnectionState.failed;
       activePeerConnections.remove(peer.deviceId);
-      notifyListeners();
+      _markPeerFailed(peer.deviceId);
     }
   }
 
   /// Disconnects a paired TCP connection with [deviceId].
   Future<void> disconnectPeer(String deviceId) async {
+    _clearFailedTimer(deviceId);
     final conn = activePeerConnections.remove(deviceId);
     if (conn != null) {
       try {
@@ -282,10 +306,14 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
           'deviceId': this.deviceId,
         });
       } catch (_) {}
-      await conn.close();
+      try {
+        await conn.close();
+      } catch (_) {}
     }
+    await _engine?.disconnectPeer(deviceId);
     peerConnectionStatus[deviceId] = PeerConnectionState.idle;
     allowedReceivePeerIds.remove(deviceId);
+    _discovery?.refreshPeer(deviceId);
     notifyListeners();
   }
 
@@ -353,6 +381,10 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    for (final timer in _failedStatusTimers.values) {
+      timer.cancel();
+    }
+    _failedStatusTimers.clear();
     sessionNotifier.dispose();
     _discovery?.stop();
     _engine?.dispose();

@@ -327,6 +327,11 @@ class TransferEngine {
 
         if (accepted) {
           onPairResponseReceived?.call(requesterId, true);
+        } else {
+          _connRemoteId.remove(conn);
+          try {
+            await conn.close();
+          } catch (_) {}
         }
         break;
 
@@ -335,12 +340,26 @@ class TransferEngine {
         final accepted = msg['accepted'] as bool? ?? false;
         if (accepted) {
           _connRemoteId[conn] = fromId;
+        } else {
+          _connRemoteId.remove(conn);
+          try {
+            await conn.close();
+          } catch (_) {}
         }
         onPairResponseReceived?.call(fromId, accepted);
         break;
 
       case MsgType.disconnect:
         final fromId = msg['deviceId'] as String;
+        // Remove conn→id mapping BEFORE calling onPeerDisconnected so that
+        // the socket's onDone (which fires right after the remote closes)
+        // finds no remote ID and does NOT invoke onPeerDisconnected a second
+        // time. Without this, recipient-initiated disconnects cause a double
+        // cleanup on the initiator side.
+        _connRemoteId.remove(conn);
+        for (final s in _swarms.values) {
+          s.removePeer(fromId);
+        }
         onPeerDisconnected?.call(fromId);
         break;
 
@@ -792,6 +811,31 @@ class TransferEngine {
         now.difference(lastTime).inMilliseconds >= 250) {
       _lastEmitTimes[tId] = now;
       _updates.add(session);
+    }
+  }
+
+  /// Disconnects any active TCP connection(s) associated with [remoteId].
+  Future<void> disconnectPeer(String remoteId) async {
+    final connsToDisconnect = <PeerConnection>[];
+    for (final entry in _connRemoteId.entries) {
+      if (entry.value == remoteId) {
+        connsToDisconnect.add(entry.key);
+      }
+    }
+    for (final conn in connsToDisconnect) {
+      _connRemoteId.remove(conn);
+      try {
+        conn.sendJson({
+          'type': MsgType.disconnect,
+          'deviceId': deviceId,
+        });
+      } catch (_) {}
+      try {
+        await conn.close();
+      } catch (_) {}
+    }
+    for (final s in _swarms.values) {
+      s.removePeer(remoteId);
     }
   }
 

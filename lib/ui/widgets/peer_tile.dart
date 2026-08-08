@@ -133,7 +133,7 @@ class _ConnectionBadge extends StatelessWidget {
         );
       case PeerConnectionState.failed:
         return const Text(
-          '· Unreachable',
+          '· Connection declined',
           style: TextStyle(color: AppTheme.danger, fontSize: 11),
         );
       case PeerConnectionState.idle:

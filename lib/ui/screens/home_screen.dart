@@ -196,9 +196,13 @@ class _HomeScreenState extends State<HomeScreen> {
     );
 
     try {
-      final targets = _selectedPeersMap.values.toList();
+      final targets = svc.peers
+          .where((p) =>
+              svc.peerConnectionStatus[p.deviceId] ==
+              PeerConnectionState.connected)
+          .toList();
       if (targets.isEmpty) {
-        throw Exception('Selected peer target is no longer available');
+        throw Exception('No connected peer available');
       }
       await svc.sendFiles(selectedFiles, targets);
     } catch (e) {
@@ -315,19 +319,14 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       );
     } else {
-      setState(() {
-        _selectedSendPeerIds.add(peer.deviceId);
-        _selectedPeersMap[peer.deviceId] = peer;
-      });
       svc.requestPairing(peer);
     }
   }
 
-  /// True when at least one selected peer has been verified as reachable.
+  /// True when at least one connected peer is available.
   bool _canSend(TransferService svc) {
-    if (_selectedSendPeerIds.isEmpty) return false;
-    return _selectedSendPeerIds.any(
-      (id) => svc.peerConnectionStatus[id] == PeerConnectionState.connected,
+    return svc.peers.any(
+      (p) => svc.peerConnectionStatus[p.deviceId] == PeerConnectionState.connected,
     );
   }
 
@@ -517,7 +516,14 @@ class _HomeScreenState extends State<HomeScreen> {
                         selected:
                             svc.allowedReceivePeerIds.contains(p.deviceId),
                         connectionState: _peerState(svc, p.deviceId),
-                        onTap: () => svc.toggleAllowedReceivePeer(p.deviceId),
+                        onTap: () {
+                          if (_peerState(svc, p.deviceId) ==
+                              PeerConnectionState.connected) {
+                            _onSendPeerTap(svc, p);
+                          } else {
+                            svc.toggleAllowedReceivePeer(p.deviceId);
+                          }
+                        },
                       ),
                     ),
                   ),
@@ -551,9 +557,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       padding: const EdgeInsets.only(bottom: 8),
                       child: PeerTile(
                         peer: p,
-                        selected: _selectedSendPeerIds.contains(p.deviceId) ||
-                            _peerState(svc, p.deviceId) ==
-                                PeerConnectionState.connected,
+                        selected: false,
                         connectionState: _peerState(svc, p.deviceId),
                         onTap: () => _onSendPeerTap(svc, p),
                       ),

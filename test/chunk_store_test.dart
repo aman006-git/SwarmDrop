@@ -47,7 +47,7 @@ void main() {
       expect(writeResult, isTrue);
       expect(store1.haveBitset[0], equals(1));
       expect(store1.haveBitset[1], equals(0));
-      await store1.close();
+      await store1.suspend();
 
       // 2. Re-open (Resume path)
       final store2 = await ChunkStore.open(manifest, destPath);

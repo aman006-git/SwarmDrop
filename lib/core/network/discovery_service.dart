@@ -231,6 +231,12 @@ class DiscoveryService {
         'deviceId': deviceId,
       }));
       _socket?.send(payload, InternetAddress('255.255.255.255'), discoveryPort);
+      final broadcasts = await _getSubnetBroadcasts();
+      for (final broadcastIp in broadcasts) {
+        try {
+          _socket?.send(payload, InternetAddress(broadcastIp), discoveryPort);
+        } catch (_) {}
+      }
     } catch (_) {}
 
     _announceTimer?.cancel();
