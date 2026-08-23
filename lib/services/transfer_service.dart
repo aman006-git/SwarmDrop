@@ -43,6 +43,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
       onIncomingOfferPrompt;
   void Function(String transferId)? onOfferCancelledPrompt;
   Future<bool> Function(PeerInfo requester)? onIncomingPairRequestPrompt;
+  void Function(String requesterDeviceId)? onPairRequestCancelledPrompt;
 
   /// Active TCP connections to paired peers.
   final Map<String, PeerConnection> activePeerConnections = {};
@@ -118,6 +119,11 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         }
         _discovery?.refreshPeer(remoteId);
         notifyListeners();
+      },
+      onPairRequestCancelled: (requesterId) {
+        Future.microtask(() {
+          onPairRequestCancelledPrompt?.call(requesterId);
+        });
       },
       onPeerDisconnected: (remoteId) {
         _clearFailedTimer(remoteId);
@@ -277,6 +283,11 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Requests a paired TCP connection with security prompt on [peer].
   Future<void> requestPairing(PeerInfo peer) async {
+    final currentStatus = peerConnectionStatus[peer.deviceId];
+    if (currentStatus == PeerConnectionState.connecting ||
+        currentStatus == PeerConnectionState.connected) {
+      return;
+    }
     _clearFailedTimer(peer.deviceId);
     peerConnectionStatus[peer.deviceId] = PeerConnectionState.connecting;
     notifyListeners();
@@ -293,6 +304,26 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
       activePeerConnections.remove(peer.deviceId);
       _markPeerFailed(peer.deviceId);
     }
+  }
+
+  /// Cancels an in-flight pair request sent to [deviceId].
+  Future<void> cancelPairing(String deviceId) async {
+    _clearFailedTimer(deviceId);
+    final conn = activePeerConnections.remove(deviceId);
+    if (conn != null) {
+      try {
+        conn.sendJson({
+          'type': MsgType.cancelPairRequest,
+          'deviceId': this.deviceId,
+        });
+      } catch (_) {}
+      try {
+        await conn.close();
+      } catch (_) {}
+    }
+    peerConnectionStatus[deviceId] = PeerConnectionState.idle;
+    _discovery?.refreshPeer(deviceId);
+    notifyListeners();
   }
 
   /// Disconnects a paired TCP connection with [deviceId].

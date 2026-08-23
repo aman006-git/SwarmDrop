@@ -59,6 +59,7 @@ class TransferEngine {
   void Function(String remoteDeviceId, String remoteDeviceName)? onPeerSelected;
   Future<bool> Function(PeerInfo requester)? onIncomingPairRequestPrompt;
   void Function(String remoteDeviceId, bool accepted)? onPairResponseReceived;
+  void Function(String remoteDeviceId)? onPairRequestCancelled;
   void Function(String remoteDeviceId)? onPeerDisconnected;
 
   final String defaultSaveDir;
@@ -74,6 +75,7 @@ class TransferEngine {
     this.onPeerSelected,
     this.onIncomingPairRequestPrompt,
     this.onPairResponseReceived,
+    this.onPairRequestCancelled,
     this.onPeerDisconnected,
   }) : onIncomingOffer = onIncomingOffer ?? ((m, p) async => null);
 
@@ -224,6 +226,7 @@ class TransferEngine {
     }, onDone: () {
       final id = _connRemoteId[conn];
       if (id != null) {
+        onPairRequestCancelled?.call(id);
         for (final s in _swarms.values) {
           s.removePeer(id);
         }
@@ -347,6 +350,15 @@ class TransferEngine {
           } catch (_) {}
         }
         onPairResponseReceived?.call(fromId, accepted);
+        break;
+
+      case MsgType.cancelPairRequest:
+        final fromId = msg['deviceId'] as String;
+        _connRemoteId.remove(conn);
+        onPairRequestCancelled?.call(fromId);
+        try {
+          await conn.close();
+        } catch (_) {}
         break;
 
       case MsgType.disconnect:
@@ -563,12 +575,16 @@ class TransferEngine {
   Future<void> _onPeerList(Map<String, dynamic> msg) async {
     final transferId = msg['transferId'] as String;
     final swarm = _swarms[transferId];
-    if (swarm == null) return;
+    if (swarm == null) {
+      return;
+    }
 
     for (final raw in (msg['peers'] as List)) {
       final info = PeerInfo.fromJson(Map<String, dynamic>.from(raw));
       if (info.deviceId == deviceId ||
-          swarm.connectionFor(info.deviceId) != null) continue;
+          swarm.connectionFor(info.deviceId) != null) {
+        continue;
+      }
       try {
         final conn = await PeerConnection.connect(info.ip, info.tcpPort,
             remoteId: info.deviceId);
@@ -640,7 +656,9 @@ class TransferEngine {
     final store = _stores[payload.transferId];
     if (session == null ||
         store == null ||
-        session.status == TransferStatus.cancelled) return;
+        session.status == TransferStatus.cancelled) {
+      return;
+    }
 
     _inFlight[payload.transferId]?.remove(payload.chunkIndex);
     _requestTimes[payload.transferId]?.remove(payload.chunkIndex);
@@ -673,10 +691,16 @@ class TransferEngine {
   void _pump(String transferId) {
     final session = _sessions[transferId];
     final swarm = _swarms[transferId];
-    if (session == null || swarm == null) return;
-    if (session.direction != TransferDirection.receiving) return;
+    if (session == null || swarm == null) {
+      return;
+    }
+    if (session.direction != TransferDirection.receiving) {
+      return;
+    }
     if (session.status == TransferStatus.completed ||
-        session.status == TransferStatus.cancelled) return;
+        session.status == TransferStatus.cancelled) {
+      return;
+    }
 
     final inFlight = _inFlight.putIfAbsent(transferId, () => <int>{});
     final reqTimes =
@@ -696,11 +720,17 @@ class TransferEngine {
     final missing = session.missingChunks.where((i) => !inFlight.contains(i));
 
     for (final index in missing) {
-      if (inFlight.length >= _kRequestWindow) break;
+      if (inFlight.length >= _kRequestWindow) {
+        break;
+      }
       final sourceId = swarm.bestSourceFor(index, excludeId: deviceId);
-      if (sourceId == null) continue;
+      if (sourceId == null) {
+        continue;
+      }
       final conn = swarm.connectionFor(sourceId);
-      if (conn == null) continue;
+      if (conn == null) {
+        continue;
+      }
 
       inFlight.add(index);
       reqTimes[index] = DateTime.now();
@@ -714,12 +744,15 @@ class TransferEngine {
 
   void _updateSenderProgress(String transferId) {
     final session = _sessions[transferId];
-    if (session == null || session.direction != TransferDirection.sending)
+    if (session == null || session.direction != TransferDirection.sending) {
       return;
+    }
 
     int maxBytes = 0;
     for (final peerId in session.peerHaveMap.keys) {
-      if (peerId == deviceId) continue;
+      if (peerId == deviceId) {
+        continue;
+      }
       final haveChunks = session.peerHaveMap[peerId] ?? {};
       int peerBytes = 0;
       for (final chunkIdx in haveChunks) {

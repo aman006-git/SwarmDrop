@@ -39,6 +39,7 @@ abstract class MsgType {
   static const String error = 'ERROR';
   static const String pairRequest = 'PAIR_REQUEST';
   static const String pairResponse = 'PAIR_RESPONSE';
+  static const String cancelPairRequest = 'CANCEL_PAIR_REQUEST';
   static const String disconnect = 'DISCONNECT';
 }
 

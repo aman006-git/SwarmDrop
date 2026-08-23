@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 /// App Theme with a modern, vibrant Purple Gradient design system.
 class AppTheme {
-  static const Color bg = Color(0xFF484268);
+  static const Color bg = Color(0xFF2A2D43);
   static const Color surface = Color(0xFF383354);
   static const Color surfaceAlt = Color(0xFF2E2A47);
   static const Color accent = Color(0xFFA855F7); // Vibrant Purple
