@@ -27,13 +27,16 @@ class FrameType {
 /// JSON control message "type" field values.
 abstract class MsgType {
   static const String hello = 'HELLO'; // handshake: deviceId/name/platform
-  static const String offer = 'OFFER'; // sender -> receiver: FileManifest
+  static const String offer = 'OFFER'; // sender -> receiver: FileManifest header
+  static const String offerChunks = 'OFFER_CHUNKS'; // follow-up chunk batch for large files
   static const String offerAccept = 'OFFER_ACCEPT'; // receiver -> sender
   static const String offerReject = 'OFFER_REJECT';
   static const String bitfield = 'BITFIELD'; // full "chunks I have" snapshot
   static const String have = 'HAVE'; // gossip: "I just got chunk N"
   static const String peerList = 'PEER_LIST'; // swarm peer-exchange
   static const String requestChunk = 'REQUEST_CHUNK';
+  static const String pause = 'PAUSE'; // user pause
+  static const String resume = 'RESUME'; // user resume
   static const String cancel = 'CANCEL';
   static const String complete = 'COMPLETE';
   static const String error = 'ERROR';
@@ -108,59 +111,78 @@ class ProtocolException implements Exception {
   String toString() => 'ProtocolException: $message';
 }
 
-/// Incrementally reassembles frames from a raw byte stream (TCP gives no
-/// message boundaries, so every socket's byte stream is piped through one
-/// of these). Feed bytes in via [addData]; complete frames come out of
-/// [frames].
+/// High-performance stream frame reassembler for TCP byte streams.
+/// Uses an expandable, self-compacting internal buffer to completely eliminate
+/// intermediate byte array allocations and garbage collection spikes when receiving
+/// large files.
 class FrameReader {
-  Uint8List _buffer = Uint8List(0);
+  Uint8List _buf = Uint8List(128 * 1024);
+  int _writeOffset = 0;
+  int _readOffset = 0;
   final _controller = StreamController<Frame>();
 
   Stream<Frame> get frames => _controller.stream;
 
   void addData(List<int> data) {
     if (data.isEmpty) return;
-    if (_buffer.isEmpty) {
-      if (data is Uint8List) {
-        _buffer = data;
-      } else {
-        _buffer = Uint8List.fromList(data);
+
+    // Compact if needed or grow buffer
+    final needed = _writeOffset + data.length;
+    if (needed > _buf.length) {
+      if (_readOffset > 0) {
+        final unread = _writeOffset - _readOffset;
+        if (unread > 0) {
+          _buf.setRange(0, unread, _buf, _readOffset);
+        }
+        _writeOffset = unread;
+        _readOffset = 0;
       }
-    } else {
-      final merged = Uint8List(_buffer.length + data.length);
-      merged.setRange(0, _buffer.length, _buffer);
-      merged.setRange(_buffer.length, merged.length, data);
-      _buffer = merged;
+      if (_writeOffset + data.length > _buf.length) {
+        int newCap = _buf.length * 2;
+        while (newCap < _writeOffset + data.length) {
+          newCap *= 2;
+        }
+        final newBuf = Uint8List(newCap);
+        newBuf.setRange(0, _writeOffset, _buf);
+        _buf = newBuf;
+      }
     }
+
+    _buf.setRange(_writeOffset, _writeOffset + data.length, data);
+    _writeOffset += data.length;
     _drain();
   }
 
   void _drain() {
-    int offset = 0;
-    while (_buffer.length - offset >= 4) {
-      final len = ByteData.sublistView(_buffer, offset, offset + 4).getUint32(0, Endian.big);
+    while (_writeOffset - _readOffset >= 4) {
+      final len = ByteData.sublistView(_buf, _readOffset, _readOffset + 4)
+          .getUint32(0, Endian.big);
       if (len <= 0 || len > kMaxFrameSize) {
         _controller.addError(ProtocolException('Invalid frame length: $len'));
         close();
         return;
       }
-      if (_buffer.length - offset < 4 + len) {
+      if (_writeOffset - _readOffset < 4 + len) {
         break; // Wait for more data
       }
 
-      final type = _buffer[offset + 4];
-      final payload = Uint8List.sublistView(_buffer, offset + 5, offset + 4 + len);
+      final type = _buf[_readOffset + 4];
+      final payload = Uint8List.fromList(
+        Uint8List.sublistView(_buf, _readOffset + 5, _readOffset + 4 + len),
+      );
       _controller.add(Frame(type, payload));
 
-      offset += 4 + len;
+      _readOffset += 4 + len;
     }
 
-    if (offset > 0) {
-      if (offset >= _buffer.length) {
-        _buffer = Uint8List(0);
-      } else {
-        _buffer = Uint8List.sublistView(_buffer, offset);
+    if (_readOffset > 0 &&
+        (_readOffset >= _writeOffset || _readOffset > 256 * 1024)) {
+      final unread = _writeOffset - _readOffset;
+      if (unread > 0) {
+        _buf.setRange(0, unread, _buf, _readOffset);
       }
+      _writeOffset = unread;
+      _readOffset = 0;
     }
   }
 

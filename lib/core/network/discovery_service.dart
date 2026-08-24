@@ -14,7 +14,7 @@ import '../models/peer_info.dart';
 /// for 8s), so the device list self-heals if a peer leaves the network.
 class DiscoveryService {
   static const int discoveryPort = 51820;
-  static const Duration announceInterval = Duration(seconds: 2);
+  static const Duration announceInterval = Duration(milliseconds: 1000);
 
   final String deviceId;
   final String deviceName;
@@ -24,12 +24,12 @@ class DiscoveryService {
   RawDatagramSocket? _socket;
   Timer? _announceTimer;
   Timer? _pruneTimer;
-  Timer? _healthTimer;
-
-  DateTime _lastReceiveTime = DateTime.now();
 
   final Map<String, PeerInfo> _peers = {};
   final _peersController = StreamController<List<PeerInfo>>.broadcast();
+
+  /// Recent peer IPs remembered for continuous probing even if broadcasts drop.
+  final Map<String, DateTime> _recentPeerIps = {};
 
   /// Callback to check if a peer currently has an active TCP connection/pairing.
   /// Connected peers are not purged even if UDP broadcasts are temporarily missed.
@@ -50,19 +50,10 @@ class DiscoveryService {
     // Cancel any existing timers to prevent duplicates on repeated calls.
     _announceTimer?.cancel();
     _pruneTimer?.cancel();
-    _healthTimer?.cancel();
     await _bindSocket();
     _announceTimer = Timer.periodic(announceInterval, (_) => _announce());
     _pruneTimer =
         Timer.periodic(const Duration(seconds: 1), (_) => _pruneStale());
-    // Health-check: if no UDP packet arrives for 15s, the socket may have
-    // silently died (common on Android Wi-Fi power saving). Force a rebind.
-    _healthTimer = Timer.periodic(const Duration(seconds: 8), (_) {
-      final sinceLastReceive = DateTime.now().difference(_lastReceiveTime);
-      if (sinceLastReceive.inSeconds >= 15) {
-        _bindSocket();
-      }
-    });
     _announce(); // announce immediately on start
   }
 
@@ -72,7 +63,7 @@ class DiscoveryService {
   Future<void> rebind() async {
     await _bindSocket();
     await _announce();
-    _emit(); // push current peers back to UI immediately
+    _emit(force: true); // push current peers back to UI immediately
   }
 
   Future<void> _bindSocket() async {
@@ -112,7 +103,6 @@ class DiscoveryService {
   }
 
   void _handleDatagram(Datagram dg) {
-    _lastReceiveTime = DateTime.now(); // refresh health-check heartbeat
     try {
       final msg = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
       final remoteId = msg['deviceId'] as String?;
@@ -123,6 +113,7 @@ class DiscoveryService {
           _peers.remove(remoteId);
           _emit(force: true);
         }
+        _recentPeerIps.remove(dg.address.address);
         return;
       }
 
@@ -130,16 +121,37 @@ class DiscoveryService {
       final peer = PeerInfo.fromJson(msg, ipOverride: dg.address.address);
       peer.lastSeen = DateTime.now(); // always refresh
       _peers[peer.deviceId] = peer;
+      _recentPeerIps[dg.address.address] = DateTime.now();
+
+      // If this peer was newly discovered, immediately send a direct unicast announcement
+      // back so two-way discovery happens instantaneously without waiting for next timer tick.
+      if (isNew) {
+        _sendDirectAnnounce(dg.address.address);
+      }
+
       _emit(force: isNew);
     } catch (_) {
       // Ignore malformed / foreign broadcast traffic on this port.
     }
   }
 
+  void _sendDirectAnnounce(String targetIp) {
+    try {
+      final payload = utf8.encode(jsonEncode({
+        'deviceId': deviceId,
+        'deviceName': deviceName,
+        'platform': platform.name,
+        'tcpPort': tcpPort,
+      }));
+      _socket?.send(payload, InternetAddress(targetIp), discoveryPort);
+    } catch (_) {}
+  }
+
   void refreshPeer(String devId) {
     final peer = _peers[devId];
     if (peer != null) {
       peer.lastSeen = DateTime.now();
+      _recentPeerIps[peer.ip] = DateTime.now();
       _emit();
     }
   }
@@ -148,6 +160,7 @@ class DiscoveryService {
     final isNew = !_peers.containsKey(peer.deviceId);
     peer.lastSeen = DateTime.now();
     _peers[peer.deviceId] = peer;
+    _recentPeerIps[peer.ip] = DateTime.now();
     _emit(force: isNew);
   }
 
@@ -157,7 +170,7 @@ class DiscoveryService {
   Future<List<String>> _getSubnetBroadcasts() async {
     final now = DateTime.now();
     if (_cachedSubnetBroadcasts.isNotEmpty &&
-        now.difference(_lastBroadcastCacheTime).inSeconds < 30) {
+        now.difference(_lastBroadcastCacheTime).inSeconds < 15) {
       return _cachedSubnetBroadcasts;
     }
     try {
@@ -195,12 +208,29 @@ class DiscoveryService {
         'tcpPort': tcpPort,
       }));
 
+      // 1. Global broadcast
       _socket?.send(payload, InternetAddress('255.255.255.255'), discoveryPort);
 
+      // 2. Subnet-directed broadcasts
       final broadcasts = await _getSubnetBroadcasts();
       for (final broadcastIp in broadcasts) {
         try {
           _socket?.send(payload, InternetAddress(broadcastIp), discoveryPort);
+        } catch (_) {}
+      }
+
+      // 3. Direct unicast announcements to current peers & recently seen IPs
+      final now = DateTime.now();
+      final targets = <String>{
+        ..._peers.values.map((p) => p.ip),
+        ..._recentPeerIps.entries
+            .where((e) => now.difference(e.value).inSeconds < 60)
+            .map((e) => e.key),
+      };
+
+      for (final targetIp in targets) {
+        try {
+          _socket?.send(payload, InternetAddress(targetIp), discoveryPort);
         } catch (_) {}
       }
     } catch (_) {
@@ -212,36 +242,58 @@ class DiscoveryService {
     final before = _peers.length;
     _peers.removeWhere((id, p) => p.isStale && !(isPeerConnected?.call(id) ?? false));
     if (_peers.length != before) _emit(force: true);
+
+    // Clean up older recent peer IPs (> 60s)
+    final now = DateTime.now();
+    _recentPeerIps.removeWhere((ip, seen) => now.difference(seen).inSeconds > 60);
   }
 
   DateTime _lastEmitTime = DateTime.fromMillisecondsSinceEpoch(0);
 
   void _emit({bool force = false}) {
     final now = DateTime.now();
-    if (force || now.difference(_lastEmitTime).inMilliseconds >= 1500) {
+    if (force || now.difference(_lastEmitTime).inMilliseconds >= 800) {
       _lastEmitTime = now;
       _peersController.add(peers);
     }
   }
 
-  Future<void> stop() async {
+  /// Sends a rapid burst of GOODBYE packets to instantly notify all peers
+  /// upon disconnect or app backgrounding/exit without waiting for stale timeout.
+  Future<void> sendGoodbye() async {
     try {
       final payload = utf8.encode(jsonEncode({
         'type': 'GOODBYE',
         'deviceId': deviceId,
       }));
-      _socket?.send(payload, InternetAddress('255.255.255.255'), discoveryPort);
       final broadcasts = await _getSubnetBroadcasts();
-      for (final broadcastIp in broadcasts) {
+      final knownIps = {
+        ..._peers.values.map((p) => p.ip),
+        ..._recentPeerIps.keys,
+      };
+
+      for (int i = 0; i < 3; i++) {
         try {
-          _socket?.send(payload, InternetAddress(broadcastIp), discoveryPort);
+          _socket?.send(payload, InternetAddress('255.255.255.255'), discoveryPort);
         } catch (_) {}
+        for (final broadcastIp in broadcasts) {
+          try {
+            _socket?.send(payload, InternetAddress(broadcastIp), discoveryPort);
+          } catch (_) {}
+        }
+        for (final ip in knownIps) {
+          try {
+            _socket?.send(payload, InternetAddress(ip), discoveryPort);
+          } catch (_) {}
+        }
       }
     } catch (_) {}
+  }
 
+  Future<void> stop() async {
+    await sendGoodbye();
     _announceTimer?.cancel();
     _pruneTimer?.cancel();
-    _healthTimer?.cancel();
     _socket?.close();
     await _peersController.close();
   }

@@ -26,6 +26,7 @@ class TransferSession {
   final Uint8List haveBitset; // 1 byte per chunk for simplicity/clarity
 
   TransferStatus status;
+  bool userPaused;
   int bytesTransferred;
   DateTime lastUpdate;
   String? errorMessage;
@@ -46,6 +47,7 @@ class TransferSession {
     required this.savePath,
     Uint8List? haveBitset,
     this.status = TransferStatus.negotiating,
+    this.userPaused = false,
     this.bytesTransferred = 0,
   })  : haveBitset = haveBitset ?? Uint8List(manifest.chunkCount),
         lastUpdate = DateTime.now();

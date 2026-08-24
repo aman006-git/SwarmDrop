@@ -9,14 +9,10 @@ import '../models/file_manifest.dart';
 const _uuid = Uuid();
 
 int getAdaptiveChunkSize(int fileSize) {
-  if (fileSize < 10 * 1024 * 1024) {
-    return 512 * 1024; // 512 KB for < 10 MB
-  } else if (fileSize < 100 * 1024 * 1024) {
-    return 1024 * 1024; // 1 MB for 10 MB - 100 MB
-  } else if (fileSize < 500 * 1024 * 1024) {
-    return 2 * 1024 * 1024; // 2 MB for 100 MB - 500 MB
+  if (fileSize < 20 * 1024 * 1024) {
+    return 512 * 1024; // 512 KB for < 20 MB
   } else {
-    return 4 * 1024 * 1024; // 4 MB for >= 500 MB
+    return 1024 * 1024; // 1 MB for >= 20 MB
   }
 }
 

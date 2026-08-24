@@ -157,7 +157,11 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     final port = await _engine!.start();
 
     _engine!.sessionUpdates.listen((session) {
-      sessions[session.manifest.transferId] = session;
+      if (session.status == TransferStatus.cancelled) {
+        sessions.remove(session.manifest.transferId);
+      } else {
+        sessions[session.manifest.transferId] = session;
+      }
       // When a paused sender session becomes active again, remove from
       // in-progress resume guard.
       if (session.status == TransferStatus.transferring) {
@@ -202,6 +206,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     if (_engine == null) return;
     for (final session in List.of(sessions.values)) {
       if (session.status != TransferStatus.paused) continue;
+      if (session.userPaused) continue; // DO NOT auto-resume if the user manually paused it!
       if (session.direction != TransferDirection.sending) continue;
       final transferId = session.manifest.transferId;
       if (_resumingTransferIds.contains(transferId)) continue;
@@ -365,6 +370,46 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     for (final file in files) {
       await _engine!.sendFile(file, targets);
     }
+  }
+
+  void pauseTransfer(String transferId) {
+    _resumingTransferIds.remove(transferId);
+    final session = sessions[transferId];
+    if (session != null) {
+      session.userPaused = true;
+      session.status = TransferStatus.paused;
+      sessionNotifier.value = sessions.values.toList();
+      notifyListeners();
+    }
+    _engine?.pauseTransfer(transferId);
+  }
+
+  Future<void> resumeTransfer(String transferId) async {
+    final session = sessions[transferId];
+    if (session == null) return;
+    if (session.status != TransferStatus.paused &&
+        session.status != TransferStatus.failed) {
+      return;
+    }
+    session.userPaused = false;
+
+    if (session.direction == TransferDirection.receiving) {
+      // Reconnect the receiver → sender socket if it dropped during pause.
+      // Only needed when the socket is gone; engine.resumeTransfer handles
+      // sending MsgType.resume over any live connections.
+      final senderId = session.manifest.senderId;
+      final senderPeer =
+          peers.where((p) => p.deviceId == senderId).firstOrNull;
+      if (senderPeer != null) {
+        await _engine?.reconnectReceiverToSender(transferId, senderPeer);
+      }
+    }
+    // engine.resumeTransfer sends MsgType.resume to all existing swarm
+    // connections and re-opens the ChunkStore. It does NOT re-send OFFER,
+    // so the receiver will NOT show the accept dialog again.
+    await _engine?.resumeTransfer(transferId);
+    sessionNotifier.value = sessions.values.toList();
+    notifyListeners();
   }
 
   void cancelTransfer(String transferId) {

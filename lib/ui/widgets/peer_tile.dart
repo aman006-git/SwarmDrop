@@ -1,4 +1,3 @@
-import 'dart:ui';
 import 'package:flutter/material.dart';
 
 import '../../core/models/peer_info.dart';
@@ -36,112 +35,163 @@ class PeerTile extends StatelessWidget {
     final isConnected = connectionState == PeerConnectionState.connected;
     final isConnecting = connectionState == PeerConnectionState.connecting;
     final isFailed = connectionState == PeerConnectionState.failed;
-    final isHighlighted = selected || isConnected || isConnecting || isFailed;
+    final isHighlighted = selected || isConnected;
 
-    // Border + icon color shifts when selected OR connected OR connecting.
-    final accentColor = isConnected
-        ? Colors.greenAccent.shade400
+    final Color borderColor = isConnected
+        ? AppTheme.success.withValues(alpha: 0.5)
         : (isConnecting
+            ? AppTheme.accent.withValues(alpha: 0.6)
+            : (isFailed
+                ? AppTheme.danger.withValues(alpha: 0.5)
+                : (selected
+                    ? AppTheme.accent.withValues(alpha: 0.6)
+                    : AppTheme.border)));
+
+    final Color iconBoxBg = isConnected
+        ? AppTheme.success.withValues(alpha: 0.12)
+        : (isConnecting || selected
+            ? AppTheme.accent.withValues(alpha: 0.12)
+            : AppTheme.surfaceAlt);
+
+    final Color iconColor = isConnected
+        ? AppTheme.success
+        : (isConnecting || selected
             ? AppTheme.accentLight
-            : (isFailed ? AppTheme.danger : AppTheme.accent));
+            : AppTheme.textSecondary);
 
-    final baseGradient = isHighlighted
-        ? LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              AppTheme.accentDim.withValues(alpha: 0.65),
-              AppTheme.accent.withValues(alpha: 0.25),
-            ],
-          )
-        : LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              Colors.white.withValues(alpha: 0.12),
-              Colors.white.withValues(alpha: 0.04),
-            ],
-          );
-
-    final borderColor = isHighlighted
-        ? accentColor
-        : Colors.white.withValues(alpha: 0.22);
-
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(16),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(16),
-          onTap: onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 200),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            decoration: BoxDecoration(
-              gradient: baseGradient,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: borderColor,
-                width: 1.2,
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.18),
-                  blurRadius: 12,
-                  offset: const Offset(0, 4),
-                ),
-              ],
+    return Material(
+      color: isHighlighted ? AppTheme.surfaceAlt : AppTheme.surface,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: borderColor,
+              width: 1.0,
             ),
-            child: Row(
-              children: [
-                Icon(_icon,
-                    color: isHighlighted ? accentColor : AppTheme.textSecondary),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        peer.deviceName,
-                        style: const TextStyle(
-                            fontWeight: FontWeight.w600, fontSize: 15),
+          ),
+          child: Row(
+            children: [
+              // Avatar device box
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: iconBoxBg,
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                child: Icon(_icon, color: iconColor, size: 20),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      peer.deviceName,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14.5,
+                        color: AppTheme.cardTextPrimary,
+                        letterSpacing: -0.2,
                       ),
-                      Row(
-                        children: [
-                          Text(
-                            peer.ip,
-                            style: const TextStyle(
-                                color: AppTheme.textSecondary, fontSize: 12),
+                    ),
+                    const SizedBox(height: 2),
+                    Row(
+                      children: [
+                        Text(
+                          peer.ip,
+                          style: const TextStyle(
+                            color: AppTheme.textMuted,
+                            fontSize: 12,
                           ),
-                          if (isHighlighted &&
-                              connectionState != PeerConnectionState.idle) ...[
-                            const SizedBox(width: 6),
-                            _ConnectionBadge(state: connectionState),
-                          ],
+                        ),
+                        if (connectionState != PeerConnectionState.idle) ...[
+                          const SizedBox(width: 6),
+                          _ConnectionBadge(state: connectionState),
                         ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              // Trailing state indicator
+              if (isConnecting)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: AppTheme.accent.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: AppTheme.accentLight.withValues(alpha: 0.25),
+                      width: 1.0,
+                    ),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 11,
+                        height: 11,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.5,
+                          color: AppTheme.accentLight,
+                        ),
+                      ),
+                      SizedBox(width: 5),
+                      Text(
+                        'Tap to cancel',
+                        style: TextStyle(
+                          color: AppTheme.accentLight,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ],
                   ),
+                )
+              else if (isConnected)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: AppTheme.success.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.check_rounded, color: AppTheme.success, size: 14),
+                      SizedBox(width: 4),
+                      Text(
+                        'Ready',
+                        style: TextStyle(
+                          color: AppTheme.success,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              else if (isFailed)
+                const Icon(Icons.error_outline_rounded,
+                    color: AppTheme.danger, size: 18)
+              else if (selected)
+                const Icon(Icons.check_circle_rounded,
+                    color: AppTheme.accent, size: 18)
+              else
+                const Icon(
+                  Icons.arrow_forward_ios_rounded,
+                  color: AppTheme.border,
+                  size: 12,
                 ),
-                // Right indicator: spinner while connecting, check when connected/selected.
-                if (isConnecting)
-                  const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: AppTheme.accentLight),
-                  )
-                else if (isConnected)
-                  Icon(Icons.wifi_rounded,
-                      color: Colors.greenAccent.shade400, size: 20)
-                else if (isFailed)
-                  const Icon(Icons.wifi_off_rounded,
-                      color: AppTheme.danger, size: 20)
-                else if (selected)
-                  const Icon(Icons.check_circle_rounded,
-                      color: AppTheme.accent, size: 20),
-              ],
-            ),
+            ],
           ),
         ),
       ),
@@ -157,21 +207,34 @@ class _ConnectionBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     switch (state) {
       case PeerConnectionState.connecting:
-        return const Text(
-          '· Connecting… (tap to cancel)',
-          style: TextStyle(color: AppTheme.accentLight, fontSize: 11),
+        return const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '· Connecting… ',
+              style: TextStyle(color: AppTheme.accentLight, fontSize: 11),
+            ),
+            Text(
+              '(tap to cancel)',
+              style: TextStyle(
+                color: AppTheme.textMuted,
+                fontSize: 11,
+              ),
+            ),
+          ],
         );
       case PeerConnectionState.connected:
-        return Text(
-          '· Connected',
+        return const Text(
+          '· Paired',
           style: TextStyle(
-              color: Colors.greenAccent.shade400,
-              fontSize: 11,
-              fontWeight: FontWeight.w600),
+            color: AppTheme.success,
+            fontSize: 11,
+            fontWeight: FontWeight.w500,
+          ),
         );
       case PeerConnectionState.failed:
         return const Text(
-          '· Connection declined',
+          '· Declined',
           style: TextStyle(color: AppTheme.danger, fontSize: 11),
         );
       case PeerConnectionState.idle:

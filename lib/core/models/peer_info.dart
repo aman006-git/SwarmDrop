@@ -20,7 +20,7 @@ class PeerInfo {
   }) : lastSeen = lastSeen ?? DateTime.now();
 
   bool get isStale =>
-      DateTime.now().difference(lastSeen) > const Duration(seconds: 4);
+      DateTime.now().difference(lastSeen) > const Duration(seconds: 18);
 
   Map<String, dynamic> toJson() => {
         'deviceId': deviceId,

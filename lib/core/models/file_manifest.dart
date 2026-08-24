@@ -29,25 +29,74 @@ class FileManifest {
 
   int get chunkCount => chunks.length;
 
-  Map<String, dynamic> toJson() => {
-        'transferId': transferId,
-        'fileName': fileName,
-        'fileSize': fileSize,
-        'chunkSize': chunkSize,
-        'fileSha256': fileSha256,
-        'senderId': senderId,
-        'chunks': chunks.map((c) => c.toJson()).toList(),
-      };
+  /// Helper to generate sequential chunk ranges from file size and chunk size.
+  static List<ChunkInfo> generateChunks({
+    required int fileSize,
+    required int chunkSize,
+    List<String>? hashes,
+  }) {
+    if (fileSize <= 0 || chunkSize <= 0) return const [];
+    final count = (fileSize / chunkSize).ceil();
+    final result = <ChunkInfo>[];
+    int offset = 0;
+    for (int i = 0; i < count; i++) {
+      final thisLen =
+          (offset + chunkSize > fileSize) ? fileSize - offset : chunkSize;
+      result.add(ChunkInfo(
+        index: i,
+        offset: offset,
+        length: thisLen,
+        sha256: (hashes != null && i < hashes.length) ? hashes[i] : '',
+      ));
+      offset += thisLen;
+    }
+    return result;
+  }
 
-  factory FileManifest.fromJson(Map<String, dynamic> json) => FileManifest(
-        transferId: json['transferId'] as String,
-        fileName: json['fileName'] as String,
-        fileSize: json['fileSize'] as int,
-        chunkSize: json['chunkSize'] as int,
-        fileSha256: json['fileSha256'] as String,
-        senderId: json['senderId'] as String,
-        chunks: (json['chunks'] as List)
-            .map((c) => ChunkInfo.fromJson(c as Map<String, dynamic>))
-            .toList(),
-      );
+  Map<String, dynamic> toJson() {
+    // Only serialize explicit chunk hashes if they exist.
+    // For large files (>50MB), hashes are empty anyway, so sending [] allows
+    // the receiver to generate chunk offsets locally with zero wire overhead.
+    final bool hasHashes =
+        chunks.isNotEmpty && chunks.any((c) => c.sha256.isNotEmpty);
+    return {
+      'transferId': transferId,
+      'fileName': fileName,
+      'fileSize': fileSize,
+      'chunkSize': chunkSize,
+      'fileSha256': fileSha256,
+      'senderId': senderId,
+      'chunkCount': chunkCount,
+      'chunks':
+          hasHashes ? chunks.map((c) => c.toJson()).toList() : <dynamic>[],
+    };
+  }
+
+  factory FileManifest.fromJson(Map<String, dynamic> json) {
+    final transferId = json['transferId'] as String;
+    final fileName = json['fileName'] as String;
+    final fileSize = json['fileSize'] as int;
+    final chunkSize = json['chunkSize'] as int;
+    final fileSha256 = json['fileSha256'] as String? ?? '';
+    final senderId = json['senderId'] as String;
+
+    List<ChunkInfo> chunks;
+    if (json['chunks'] != null && (json['chunks'] as List).isNotEmpty) {
+      chunks = (json['chunks'] as List)
+          .map((c) => ChunkInfo.fromJson(c as Map<String, dynamic>))
+          .toList();
+    } else {
+      chunks = generateChunks(fileSize: fileSize, chunkSize: chunkSize);
+    }
+
+    return FileManifest(
+      transferId: transferId,
+      fileName: fileName,
+      fileSize: fileSize,
+      chunkSize: chunkSize,
+      fileSha256: fileSha256,
+      senderId: senderId,
+      chunks: chunks,
+    );
+  }
 }

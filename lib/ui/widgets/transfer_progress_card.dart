@@ -9,10 +9,19 @@ import '../../core/models/transfer_session.dart';
 import '../../services/transfer_service.dart';
 import '../theme/app_theme.dart';
 
-class TransferProgressCard extends StatelessWidget {
+class TransferProgressCard extends StatefulWidget {
   final TransferSession session;
 
   const TransferProgressCard({super.key, required this.session});
+
+  @override
+  State<TransferProgressCard> createState() => _TransferProgressCardState();
+}
+
+class _TransferProgressCardState extends State<TransferProgressCard> {
+  /// True for 600 ms after any action button tap to prevent gesture leaking
+  /// into a newly-drawn button that replaces the tapped one (e.g. Pause → Resume).
+  bool _busy = false;
 
   String _formatBytes(int bytes) {
     if (bytes <= 0) return '0 B';
@@ -22,12 +31,12 @@ class TransferProgressCard extends StatelessWidget {
     return '${val.toStringAsFixed(val < 10 && i > 0 ? 1 : 0)} ${units[i]}';
   }
 
-  void _openFile(BuildContext context) async {
-    final path = session.savePath;
+  void _openFile() async {
+    final path = widget.session.savePath;
     if (path.isEmpty) return;
     final file = File(path);
     if (!await file.exists()) {
-      if (context.mounted) {
+      if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('File does not exist on disk')),
         );
@@ -37,8 +46,20 @@ class TransferProgressCard extends StatelessWidget {
     await OpenFilex.open(path);
   }
 
+  /// Runs [action] and then sets _busy for 600 ms so subsequent button
+  /// renders in the same gesture cycle cannot fire their onTap immediately.
+  void _act(VoidCallback action) {
+    if (_busy) return;
+    setState(() => _busy = true);
+    action();
+    Future.delayed(const Duration(milliseconds: 600), () {
+      if (mounted) setState(() => _busy = false);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    final session = widget.session;
     final m = session.manifest;
     final isSending = session.direction == TransferDirection.sending;
     final pct = (session.progress * 100).clamp(0, 100);
@@ -47,129 +68,304 @@ class TransferProgressCard extends StatelessWidget {
     final isPaused = session.status == TransferStatus.paused;
     final isCompleted = session.status == TransferStatus.completed;
 
-    // Paused (connection lost) uses an amber warning palette.
     final cardColor = isPaused
-        ? Colors.amber.withValues(alpha: 0.08)
+        ? AppTheme.warning.withValues(alpha: 0.05)
         : AppTheme.surface;
-    final progressColor =
-        isPaused ? Colors.amber.shade600 : AppTheme.accent;
+    final progressColor = isPaused
+        ? AppTheme.warning
+        : (isCompleted
+            ? AppTheme.success
+            : (isSending ? AppTheme.accent : AppTheme.accentLight));
 
     return Container(
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      padding: const EdgeInsets.all(16),
+      margin: const EdgeInsets.symmetric(vertical: 5),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: cardColor,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         border: isPaused
-            ? Border.all(color: Colors.amber.withValues(alpha: 0.4))
-            : null,
+            ? Border.all(color: AppTheme.warning.withValues(alpha: 0.4), width: 1.0)
+            : Border.all(color: AppTheme.border, width: 1.0),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Icon(
-                isPaused
-                    ? Icons.wifi_off_rounded
-                    : (isSending
-                        ? Icons.upload_rounded
-                        : Icons.download_rounded),
-                color: progressColor,
-                size: 18,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  m.fileName,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+              // Minimal icon container
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: progressColor.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Icon(
+                  isPaused
+                      ? Icons.wifi_off_rounded
+                      : (isSending
+                          ? Icons.arrow_upward_rounded
+                          : Icons.arrow_downward_rounded),
+                  color: progressColor,
+                  size: 16,
                 ),
               ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      m.fileName,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                        color: AppTheme.cardTextPrimary,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${_formatBytes(session.bytesTransferred)} of ${_formatBytes(m.fileSize)}',
+                      style: const TextStyle(
+                        color: AppTheme.textMuted,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
               Text(
                 '${pct.toStringAsFixed(0)}%',
                 style: TextStyle(
                   color: progressColor,
-                  fontWeight: FontWeight.w700,
-                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 14,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
-              // Show cancel (discard) button for both active and paused sessions.
-              if (isActive || isPaused) ...[
-                const SizedBox(width: 8),
-                InkWell(
-                  onTap: () {
-                    final svc = Provider.of<TransferService>(context, listen: false);
-                    svc.cancelTransfer(m.transferId);
-                  },
-                  borderRadius: BorderRadius.circular(12),
-                  child: const Padding(
-                    padding: EdgeInsets.all(4),
-                    child: Icon(
-                      Icons.close_rounded,
-                      color: Colors.redAccent,
-                      size: 20,
-                    ),
-                  ),
+              IgnorePointer(
+                ignoring: _busy,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (isActive) ...[
+                      const SizedBox(width: 8),
+                      InkWell(
+                        onTap: () => _act(() {
+                          final svc = Provider.of<TransferService>(context,
+                              listen: false);
+                          svc.pauseTransfer(m.transferId);
+                        }),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surfaceAlt,
+                            borderRadius: BorderRadius.circular(6),
+                            border:
+                                Border.all(color: AppTheme.border, width: 1),
+                          ),
+                          child: const Icon(
+                            Icons.pause_rounded,
+                            color: AppTheme.textSecondary,
+                            size: 16,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      InkWell(
+                        onTap: () => _act(() {
+                          final svc = Provider.of<TransferService>(context,
+                              listen: false);
+                          svc.cancelTransfer(m.transferId);
+                        }),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            color: AppTheme.danger.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: const Icon(
+                            Icons.close_rounded,
+                            color: AppTheme.danger,
+                            size: 16,
+                          ),
+                        ),
+                      ),
+                    ] else if (isPaused) ...[
+                      const SizedBox(width: 8),
+                      InkWell(
+                        onTap: () => _act(() {
+                          final svc = Provider.of<TransferService>(context,
+                              listen: false);
+                          svc.resumeTransfer(m.transferId);
+                        }),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: AppTheme.accent.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color:
+                                  AppTheme.accentLight.withValues(alpha: 0.3),
+                              width: 1,
+                            ),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.play_arrow_rounded,
+                                color: AppTheme.accentLight,
+                                size: 15,
+                              ),
+                              SizedBox(width: 3),
+                              Text(
+                                'Resume',
+                                style: TextStyle(
+                                  color: AppTheme.accentLight,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      InkWell(
+                        onTap: () => _act(() {
+                          final svc = Provider.of<TransferService>(context,
+                              listen: false);
+                          svc.cancelTransfer(m.transferId);
+                        }),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surfaceAlt,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: const Icon(
+                            Icons.close_rounded,
+                            color: AppTheme.textMuted,
+                            size: 16,
+                          ),
+                        ),
+                      ),
+                    ] else if (isCompleted) ...[
+                      const SizedBox(width: 8),
+                      if (!isSending) ...[
+                        TextButton.icon(
+                          onPressed: () => _openFile(),
+                          style: TextButton.styleFrom(
+                            backgroundColor:
+                                AppTheme.accent.withValues(alpha: 0.12),
+                            foregroundColor: AppTheme.accent,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 4),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(6)),
+                          ),
+                          icon: const Icon(Icons.folder_open_rounded, size: 14),
+                          label: const Text(
+                            'Open',
+                            style: TextStyle(
+                                fontSize: 11.5, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                      InkWell(
+                        onTap: () => _act(() {
+                          final svc = Provider.of<TransferService>(context,
+                              listen: false);
+                          svc.cancelTransfer(m.transferId);
+                        }),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surfaceAlt,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: const Icon(
+                            Icons.close_rounded,
+                            color: AppTheme.textMuted,
+                            size: 16,
+                          ),
+                        ),
+                      ),
+                    ] else ...[
+                      const SizedBox(width: 8),
+                      InkWell(
+                        onTap: () => _act(() {
+                          final svc = Provider.of<TransferService>(context,
+                              listen: false);
+                          svc.cancelTransfer(m.transferId);
+                        }),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surfaceAlt,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: const Icon(
+                            Icons.close_rounded,
+                            color: AppTheme.textMuted,
+                            size: 16,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
-              ] else if (isCompleted && !isSending) ...[
-                const SizedBox(width: 8),
-                ElevatedButton.icon(
-                  onPressed: () => _openFile(context),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.accent.withValues(alpha: 0.2),
-                    foregroundColor: AppTheme.accent,
-                    elevation: 0,
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                    minimumSize: Size.zero,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                  ),
-                  icon: const Icon(Icons.folder_open_rounded, size: 16),
-                  label: const Text('Open', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-                ),
-              ],
+              ),
             ],
           ),
-          // "Connection lost" banner shown only when paused.
           if (isPaused) ...[
-            const SizedBox(height: 6),
-            Text(
-              'Connection lost — will resume automatically when reconnected',
-              style: TextStyle(
-                color: Colors.amber.shade700,
-                fontSize: 11,
-                fontStyle: FontStyle.italic,
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: AppTheme.warning.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.pause_circle_outline_rounded,
+                      size: 13, color: AppTheme.warning.withValues(alpha: 0.9)),
+                  const SizedBox(width: 6),
+                  Text(
+                    'Transfer paused — tap Resume to continue',
+                    style: TextStyle(
+                      color: AppTheme.warning.withValues(alpha: 0.95),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
           const SizedBox(height: 10),
           ClipRRect(
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: BorderRadius.circular(3),
             child: LinearProgressIndicator(
               value: session.progress.clamp(0, 1),
-              minHeight: 7,
+              minHeight: 4,
               valueColor: AlwaysStoppedAnimation<Color>(progressColor),
-              backgroundColor: progressColor.withValues(alpha: 0.15),
+              backgroundColor: AppTheme.surfaceAlt,
             ),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                '${_formatBytes(session.bytesTransferred)} / ${_formatBytes(m.fileSize)}',
-                style: const TextStyle(color: AppTheme.textSecondary, fontSize: 12),
-              ),
-              Text(
-                isPaused ? 'Connection lost' : session.status.name,
-                style: TextStyle(
-                  color: isPaused ? Colors.amber.shade600 : AppTheme.textSecondary,
-                  fontSize: 12,
-                  fontWeight: isPaused ? FontWeight.w600 : FontWeight.normal,
-                ),
-              ),
-            ],
           ),
         ],
       ),

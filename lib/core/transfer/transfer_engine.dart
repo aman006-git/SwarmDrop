@@ -15,7 +15,7 @@ import 'swarm_coordinator.dart';
 /// across whichever swarm peers currently look like the best source.
 /// Kept deliberately modest to avoid saturating the event loop with
 /// concurrent large-buffer reads and socket writes.
-const int _kRequestWindow = 8;
+const int _kRequestWindow = 4;
 
 /// Orchestrates every role a node can play in a transfer:
 ///  - the original sender (owns the source file, seeds the swarm)
@@ -37,9 +37,11 @@ class TransferEngine {
   final Map<String, File> _sourceFiles = {}; // sending role
   final Map<String, RandomAccessFile> _sourceRafs =
       {}; // cached RAF per source file
+  final Map<String, Future<void>> _sourceReadQueues = {}; // sequentialized reads
   final Map<String, ChunkStore> _stores = {}; // receiving role
   final Map<String, Set<int>> _inFlight = {};
   final Map<PeerConnection, String> _connRemoteId = {};
+  final Map<PeerConnection, String> _connRemoteName = {};
 
   /// Periodic timer that calls [_pump] for every active receiving session
   /// so stalled in-flight requests (>2 s timeout) are detected and
@@ -151,16 +153,19 @@ class TransferEngine {
       final conn = await PeerConnection.connect(target.ip, target.tcpPort,
           remoteId: target.deviceId);
       _connRemoteId[conn] = target.deviceId;
+      _connRemoteName[conn] = target.deviceName;
       _listen(conn);
 
-      conn.sendJson({
+      await conn.sendJsonFlushed({
         'type': MsgType.hello,
         'deviceId': deviceId,
         'deviceName': deviceName,
         'platform': platform.name,
         'transferId': manifest.transferId,
       });
-      conn.sendJson({'type': MsgType.offer, ...manifest.toJson()});
+
+      // Manifest JSON is compact (~180B for any size) and flushed to socket
+      await conn.sendJsonFlushed({'type': MsgType.offer, ...manifest.toJson()});
       swarm.addPeer(target, conn);
     } catch (e) {
       session.errorMessage = 'Failed to reach ${target.deviceName}: $e';
@@ -224,14 +229,17 @@ class TransferEngine {
       if (msg == null) return;
       await _onJson(conn, msg);
     }, onDone: () {
-      final id = _connRemoteId[conn];
+      _connRemoteName.remove(conn);
+      final id = _connRemoteId.remove(conn);
       if (id != null) {
         onPairRequestCancelled?.call(id);
         for (final s in _swarms.values) {
           s.removePeer(id);
         }
-        _connRemoteId.remove(conn);
-        onPeerDisconnected?.call(id);
+        final stillConnected = _connRemoteId.containsValue(id);
+        if (!stillConnected) {
+          onPeerDisconnected?.call(id);
+        }
       }
 
       for (final transferId in List.of(_sessions.keys)) {
@@ -294,11 +302,13 @@ class TransferEngine {
   Future<void> _onJson(PeerConnection conn, Map<String, dynamic> msg) async {
     switch (msg['type']) {
       case MsgType.hello:
-        _connRemoteId[conn] = msg['deviceId'] as String;
+        final fromId = msg['deviceId'] as String;
+        final devName = msg['deviceName'] as String? ?? 'Peer';
+        _connRemoteId[conn] = fromId;
+        _connRemoteName[conn] = devName;
         final helloTransferId = msg['transferId'] as String? ?? '';
         if (helloTransferId.isEmpty) {
-          final remoteName = msg['deviceName'] as String? ?? 'Unknown';
-          onPeerSelected?.call(msg['deviceId'] as String, remoteName);
+          onPeerSelected?.call(fromId, devName);
         }
         break;
 
@@ -312,6 +322,7 @@ class TransferEngine {
           orElse: () => DevicePlatform.unknown,
         );
         _connRemoteId[conn] = requesterId;
+        _connRemoteName[conn] = requesterName;
 
         final requester = PeerInfo(
           deviceId: requesterId,
@@ -332,6 +343,7 @@ class TransferEngine {
           onPairResponseReceived?.call(requesterId, true);
         } else {
           _connRemoteId.remove(conn);
+          _connRemoteName.remove(conn);
           try {
             await conn.close();
           } catch (_) {}
@@ -345,6 +357,7 @@ class TransferEngine {
           _connRemoteId[conn] = fromId;
         } else {
           _connRemoteId.remove(conn);
+          _connRemoteName.remove(conn);
           try {
             await conn.close();
           } catch (_) {}
@@ -355,6 +368,7 @@ class TransferEngine {
       case MsgType.cancelPairRequest:
         final fromId = msg['deviceId'] as String;
         _connRemoteId.remove(conn);
+        _connRemoteName.remove(conn);
         onPairRequestCancelled?.call(fromId);
         try {
           await conn.close();
@@ -369,6 +383,7 @@ class TransferEngine {
         // time. Without this, recipient-initiated disconnects cause a double
         // cleanup on the initiator side.
         _connRemoteId.remove(conn);
+        _connRemoteName.remove(conn);
         for (final s in _swarms.values) {
           s.removePeer(fromId);
         }
@@ -404,6 +419,67 @@ class TransferEngine {
         await _onRequestChunk(conn, msg);
         break;
 
+      case MsgType.pause:
+        final tId = msg['transferId'] as String?;
+        if (tId != null) {
+          final session = _sessions[tId];
+          if (session != null && session.status == TransferStatus.transferring) {
+            session.userPaused = true;
+            session.status = TransferStatus.paused;
+            _inFlight.remove(tId);
+            _requestTimes.remove(tId);
+            if (session.direction == TransferDirection.receiving) {
+              final store = _stores.remove(tId);
+              store?.suspend();
+            }
+            _maybeStopPumpTimer();
+            _emit(session, force: true);
+          }
+        }
+        break;
+
+      case MsgType.resume:
+        final tId = msg['transferId'] as String?;
+        if (tId != null) {
+          final session = _sessions[tId];
+          if (session != null &&
+              (session.status == TransferStatus.paused ||
+                  session.status == TransferStatus.failed)) {
+            session.userPaused = false;
+            final devId = msg['deviceId'] as String?;
+            if (devId != null && msg.containsKey('have')) {
+              final haveSet = List<int>.from(msg['have'] as List).toSet();
+              _swarms[tId]?.recordBitfield(devId, haveSet.toList());
+              session.peerHaveMap[devId] = haveSet;
+              _updateSenderProgress(tId);
+            }
+            if (session.direction == TransferDirection.sending) {
+              if (!_sourceRafs.containsKey(tId)) {
+                final src = _sourceFiles[tId];
+                if (src != null) {
+                  try {
+                    _sourceRafs[tId] = await src.open();
+                  } catch (_) {}
+                }
+              }
+            } else {
+              var store = _stores[tId];
+              if (store == null && session.savePath.isNotEmpty) {
+                store =
+                    await ChunkStore.open(session.manifest, session.savePath);
+                _stores[tId] = store;
+              }
+            }
+            session.status = TransferStatus.transferring;
+            _emit(session, force: true);
+            if (session.direction == TransferDirection.receiving) {
+              _startPumpTimer();
+              _pump(tId);
+            }
+          }
+        }
+        break;
+
       case MsgType.cancel:
         final tId = msg['transferId'] as String?;
         if (tId != null) {
@@ -431,14 +507,25 @@ class TransferEngine {
   Future<void> _onOffer(PeerConnection conn, Map<String, dynamic> msg) async {
     final manifest = FileManifest.fromJson(msg);
     final senderId = _connRemoteId[conn] ?? manifest.senderId;
+    final senderName = _connRemoteName[conn] ?? 'Peer';
     final senderInfo = PeerInfo(
       deviceId: senderId,
-      deviceName: 'sender',
+      deviceName: senderName,
       platform: DevicePlatform.unknown,
       ip: (conn.socket.remoteAddress).address,
       tcpPort: conn.socket.remotePort,
     );
 
+    await _acceptOffer(conn, manifest, senderInfo);
+  }
+
+  // -- common accept/reject path after manifest is fully assembled ----------
+
+  Future<void> _acceptOffer(
+    PeerConnection conn,
+    FileManifest manifest,
+    PeerInfo senderInfo,
+  ) async {
     // ── Resume path ────────────────────────────────────────────────────────
     // If a session for this transferId already exists and is paused (i.e. the
     // connection dropped earlier but the user did NOT cancel), treat the new
@@ -455,7 +542,7 @@ class TransferEngine {
       _swarms[manifest.transferId] = swarm;
       swarm.addPeer(senderInfo, conn,
           isSeed: true, chunkCount: manifest.chunkCount);
-      _connRemoteId[conn] = senderId;
+      _connRemoteId[conn] = senderInfo.deviceId;
 
       // Re-sync our have-bitset with the sender so it knows what to skip.
       conn.sendJson({
@@ -468,16 +555,7 @@ class TransferEngine {
       existingSession.status = TransferStatus.transferring;
       _emit(existingSession, force: true);
 
-      _pumpTimer ??= Timer.periodic(const Duration(milliseconds: 500), (_) {
-        for (final tId in List.of(_sessions.keys)) {
-          final s = _sessions[tId];
-          if (s != null &&
-              s.direction == TransferDirection.receiving &&
-              s.status == TransferStatus.transferring) {
-            _pump(tId);
-          }
-        }
-      });
+      _startPumpTimer();
       _pump(manifest.transferId);
       return;
     }
@@ -510,7 +588,7 @@ class TransferEngine {
     // Mark sender as seed node holding all chunks
     swarm.addPeer(senderInfo, conn,
         isSeed: true, chunkCount: manifest.chunkCount);
-    _connRemoteId[conn] = senderId;
+    _connRemoteId[conn] = senderInfo.deviceId;
 
     conn.sendJson({
       'type': MsgType.offerAccept,
@@ -520,8 +598,13 @@ class TransferEngine {
     });
 
     // Start the periodic pump timer if not already running.
-    // This ensures stalled in-flight slots are reclaimed and re-requested
-    // even when no new chunk frames arrive (progress bar would freeze otherwise).
+    _startPumpTimer();
+
+    _emit(session);
+    _pump(manifest.transferId);
+  }
+
+  void _startPumpTimer() {
     _pumpTimer ??= Timer.periodic(const Duration(milliseconds: 500), (_) {
       for (final tId in List.of(_sessions.keys)) {
         final s = _sessions[tId];
@@ -532,9 +615,6 @@ class TransferEngine {
         }
       }
     });
-
-    _emit(session);
-    _pump(manifest.transferId);
   }
 
   // -- sender side: a target accepted our offer ---------------------------
@@ -631,16 +711,30 @@ class TransferEngine {
       String transferId, FileManifest manifest, int index) async {
     final source = _sourceFiles[transferId];
     if (source != null) {
-      // Reuse a cached RandomAccessFile to avoid per-chunk open() syscall overhead,
-      // using async I/O to avoid blocking the main event loop thread.
-      RandomAccessFile? raf = _sourceRafs[transferId];
-      if (raf == null) {
-        raf = await source.open();
-        _sourceRafs[transferId] = raf;
+      // Sequentialize reads on the source file to prevent setPosition collision
+      final prev = _sourceReadQueues[transferId] ?? Future.value();
+      final completer = Completer<void>();
+      _sourceReadQueues[transferId] = completer.future;
+
+      try {
+        await prev;
+      } catch (_) {}
+
+      try {
+        RandomAccessFile? raf = _sourceRafs[transferId];
+        if (raf == null) {
+          raf = await source.open();
+          _sourceRafs[transferId] = raf;
+        }
+        final chunk = manifest.chunks[index];
+        await raf.setPosition(chunk.offset);
+        final bytes = await raf.read(chunk.length);
+        return bytes;
+      } catch (_) {
+        return null;
+      } finally {
+        completer.complete();
       }
-      final chunk = manifest.chunks[index];
-      await raf.setPosition(chunk.offset);
-      return await raf.read(chunk.length);
     }
     final store = _stores[transferId];
     if (store != null && store.haveBitset[index] == 1) {
@@ -656,7 +750,8 @@ class TransferEngine {
     final store = _stores[payload.transferId];
     if (session == null ||
         store == null ||
-        session.status == TransferStatus.cancelled) {
+        session.status == TransferStatus.cancelled ||
+        session.status == TransferStatus.paused) {
       return;
     }
 
@@ -697,8 +792,7 @@ class TransferEngine {
     if (session.direction != TransferDirection.receiving) {
       return;
     }
-    if (session.status == TransferStatus.completed ||
-        session.status == TransferStatus.cancelled) {
+    if (session.status != TransferStatus.transferring) {
       return;
     }
 
@@ -771,6 +865,154 @@ class TransferEngine {
     _emit(session);
   }
 
+  void pauseTransfer(String transferId) {
+    final session = _sessions[transferId];
+    if (session == null) {
+      return;
+    }
+    if (session.status == TransferStatus.completed ||
+        session.status == TransferStatus.cancelled) {
+      return;
+    }
+
+    session.userPaused = true;
+    session.status = TransferStatus.paused;
+    _inFlight.remove(transferId);
+    _requestTimes.remove(transferId);
+
+    // Broadcast pause to ALL connected swarm peers
+    final swarm = _swarms[transferId];
+    if (swarm != null) {
+      for (final conn in swarm.allConnections) {
+        try {
+          conn.sendJson({
+            'type': MsgType.pause,
+            'transferId': transferId,
+            'deviceId': deviceId,
+          });
+        } catch (_) {}
+      }
+    }
+
+    if (session.direction == TransferDirection.receiving) {
+      final store = _stores.remove(transferId);
+      store?.suspend(); // persist bitset
+    }
+
+    _maybeStopPumpTimer();
+    _emit(session, force: true);
+  }
+
+  Future<void> resumeTransfer(String transferId) async {
+    final session = _sessions[transferId];
+    if (session == null) {
+      return;
+    }
+    if (session.status != TransferStatus.paused &&
+        session.status != TransferStatus.failed) {
+      return;
+    }
+
+    session.userPaused = false;
+    session.status = TransferStatus.transferring;
+    _emit(session, force: true);
+
+    if (session.direction == TransferDirection.sending) {
+      // Re-open source RAF if needed
+      if (!_sourceRafs.containsKey(transferId)) {
+        final src = _sourceFiles[transferId];
+        if (src != null) {
+          try {
+            _sourceRafs[transferId] = await src.open();
+          } catch (_) {}
+        }
+      }
+      // Broadcast resume to connected swarm peers
+      final swarm = _swarms[transferId];
+      if (swarm != null) {
+        for (final conn in swarm.allConnections) {
+          try {
+            conn.sendJson({
+              'type': MsgType.resume,
+              'transferId': transferId,
+              'deviceId': deviceId,
+            });
+          } catch (_) {}
+        }
+      }
+    } else {
+      // Receiving role: re-open ChunkStore if needed
+      var store = _stores[transferId];
+      if (store == null && session.savePath.isNotEmpty) {
+        store = await ChunkStore.open(session.manifest, session.savePath);
+        _stores[transferId] = store;
+      }
+
+      final swarm = _swarms[transferId];
+      if (swarm != null) {
+        for (final conn in swarm.allConnections) {
+          try {
+            conn.sendJson({
+              'type': MsgType.resume,
+              'transferId': transferId,
+              'deviceId': deviceId,
+              'have': store?.haveIndices ?? session.haveIndices,
+            });
+          } catch (_) {}
+        }
+      }
+
+      _startPumpTimer();
+      _pump(transferId);
+    }
+  }
+
+  /// Re-establishes a direct receiver->sender connection if the socket was
+  /// lost while paused, allowing the receiver to resume seamlessly.
+  Future<void> reconnectReceiverToSender(
+      String transferId, PeerInfo senderPeer) async {
+    final session = _sessions[transferId];
+    if (session == null) return;
+    final swarm =
+        _swarms.putIfAbsent(transferId, () => SwarmCoordinator(transferId));
+
+    if (swarm.connectionFor(senderPeer.deviceId) != null) return;
+
+    try {
+      final conn = await PeerConnection.connect(
+        senderPeer.ip,
+        senderPeer.tcpPort,
+        remoteId: senderPeer.deviceId,
+      );
+      _connRemoteId[conn] = senderPeer.deviceId;
+      _listen(conn);
+
+      var store = _stores[transferId];
+      if (store == null && session.savePath.isNotEmpty) {
+        store = await ChunkStore.open(session.manifest, session.savePath);
+        _stores[transferId] = store;
+      }
+
+      conn.sendJson({
+        'type': MsgType.hello,
+        'deviceId': deviceId,
+        'deviceName': deviceName,
+        'platform': platform.name,
+        'transferId': transferId,
+      });
+
+      conn.sendJson({
+        'type': MsgType.offerAccept,
+        'transferId': transferId,
+        'deviceId': deviceId,
+        'have': store?.haveIndices ?? session.haveIndices,
+      });
+
+      swarm.addPeer(senderPeer, conn,
+          isSeed: true, chunkCount: session.manifest.chunkCount);
+    } catch (_) {}
+  }
+
   void cancelTransfer(String transferId) {
     final session = _sessions[transferId];
     if (session == null) return;
@@ -809,6 +1051,7 @@ class TransferEngine {
 
     _sourceRafs.remove(transferId)?.close();
     _sourceFiles.remove(transferId);
+    _sourceReadQueues.remove(transferId);
     _swarms.remove(transferId);
     _sessions.remove(transferId);
 
