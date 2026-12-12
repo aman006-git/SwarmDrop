@@ -32,6 +32,8 @@ dependencies:
   wakelock_plus: ^1.2.5
   open_filex: ^4.7.0
   desktop_drop: ^0.8.4
+  basic_utils: ^5.8.2
+  pointycastle: ^4.0.0
 
 dev_dependencies:
   flutter_test:

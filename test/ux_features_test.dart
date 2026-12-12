@@ -10,8 +10,10 @@ import 'package:swarmdrop/core/models/peer_info.dart';
 import 'package:swarmdrop/core/models/text_snippet.dart';
 import 'package:swarmdrop/core/models/transfer_session.dart';
 import 'package:swarmdrop/core/transfer/transfer_engine.dart';
+import 'package:swarmdrop/services/background_service.dart';
 import 'package:swarmdrop/services/transfer_service.dart';
 import 'package:swarmdrop/ui/screens/home_screen.dart';
+import 'package:swarmdrop/ui/widgets/peer_tile.dart';
 
 void main() {
   test('sanitizeRelativePath preserves safe subfolders and blocks traversal', () {
@@ -273,5 +275,103 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(result, isNull);
+  });
+
+  testWidgets('BackgroundPlatformBridge syncs state and receives stop callback',
+      (tester) async {
+    const channel = MethodChannel('com.example.swarmdrop/background');
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    bool stopped = false;
+    bool appClosed = false;
+    final bridge = BackgroundPlatformBridge();
+    bridge.init(
+      onUserStoppedFromSystem: () => stopped = true,
+      onAppClosed: () => appClosed = true,
+    );
+
+    await bridge.syncState(
+      backgroundModeEnabled: true,
+      hasActiveTransfers: true,
+      activeCount: 2,
+      summary: 'Active: 2 transfers',
+    );
+
+    if (Platform.isWindows || Platform.isAndroid) {
+      expect(calls.length, equals(1));
+      expect(calls.first.method, equals('syncBackgroundState'));
+      expect(calls.first.arguments['backgroundEnabled'], isTrue);
+      expect(calls.first.arguments['activeCount'], equals(2));
+    }
+
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+      'com.example.swarmdrop/background',
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('onBackgroundStopped'),
+      ),
+      (_) {},
+    );
+    expect(stopped, isTrue);
+
+    await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .handlePlatformMessage(
+      'com.example.swarmdrop/background',
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('onAppClosed'),
+      ),
+      (_) {},
+    );
+    expect(appClosed, isTrue);
+  });
+
+  test('TransferService multi-peer Group Drop target selection logic', () {
+    final svc = TransferService();
+    final p1 = PeerInfo(
+        deviceId: 'p1',
+        deviceName: 'Peer 1',
+        platform: DevicePlatform.android,
+        ip: '10.0.0.1',
+        tcpPort: 51821);
+    final p2 = PeerInfo(
+        deviceId: 'p2',
+        deviceName: 'Peer 2',
+        platform: DevicePlatform.windows,
+        ip: '10.0.0.2',
+        tcpPort: 51821);
+    final p3 = PeerInfo(
+        deviceId: 'p3',
+        deviceName: 'Peer 3',
+        platform: DevicePlatform.android,
+        ip: '10.0.0.3',
+        tcpPort: 51821);
+    svc.peers = [p1, p2, p3];
+    svc.peerConnectionStatus['p1'] = PeerConnectionState.connected;
+    svc.peerConnectionStatus['p2'] = PeerConnectionState.connected;
+    svc.peerConnectionStatus['p3'] = PeerConnectionState.idle;
+
+    // Default (none selected): targets all connected peers
+    expect(svc.activeSendTargets.map((p) => p.deviceId), equals(['p1', 'p2']));
+
+    // Selecting p2 narrows send targets to [p2], while idle p3 cannot be selected
+    svc.toggleTargetSelection('p2');
+    svc.toggleTargetSelection('p3');
+    expect(svc.activeSendTargets.map((p) => p.deviceId), equals(['p2']));
+
+    svc.selectAllConnectedTargets();
+    expect(svc.activeSendTargets.map((p) => p.deviceId), equals(['p1', 'p2']));
+
+    svc.clearSelectedTargets();
+    expect(svc.selectedTargetIds, isEmpty);
+    expect(svc.activeSendTargets.map((p) => p.deviceId), equals(['p1', 'p2']));
   });
 }

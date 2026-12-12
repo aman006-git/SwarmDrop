@@ -8,6 +8,7 @@ class PeerInfo {
   final DevicePlatform platform;
   final String ip;
   final int tcpPort;
+  final String certFingerprint;
   DateTime lastSeen;
 
   PeerInfo({
@@ -16,6 +17,7 @@ class PeerInfo {
     required this.platform,
     required this.ip,
     required this.tcpPort,
+    this.certFingerprint = '',
     DateTime? lastSeen,
   }) : lastSeen = lastSeen ?? DateTime.now();
 
@@ -28,6 +30,7 @@ class PeerInfo {
         'platform': platform.name,
         'ip': ip,
         'tcpPort': tcpPort,
+        if (certFingerprint.isNotEmpty) 'certFp': certFingerprint,
       };
 
   factory PeerInfo.fromJson(Map<String, dynamic> json, {String? ipOverride}) {
@@ -40,6 +43,7 @@ class PeerInfo {
       ),
       ip: ipOverride ?? (json['ip'] as String? ?? ''),
       tcpPort: (json['tcpPort'] as num?)?.toInt() ?? 51821,
+      certFingerprint: json['certFp'] as String? ?? '',
     );
   }
 }

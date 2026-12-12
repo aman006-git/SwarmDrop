@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../models/file_manifest.dart';
 import '../models/peer_info.dart';
@@ -8,6 +9,7 @@ import '../models/text_snippet.dart';
 import '../models/transfer_session.dart';
 import '../network/peer_connection.dart';
 import '../network/protocol.dart';
+import '../network/tls_identity.dart';
 import '../storage/chunk_store.dart';
 import 'file_chunker.dart';
 import 'swarm_coordinator.dart';
@@ -108,12 +110,21 @@ class TransferEngine {
   void Function(TextSnippetItem snippet)? onTextSnippetReceived;
 
   final String defaultSaveDir;
+  TlsIdentity? _tlsIdentity;
+  final Map<String, String> _knownPeerFingerprints = {};
+  bool Function(String remoteDeviceId, String actualFingerprint,
+      {bool isPairing})? onVerifyPeerCertificate;
+  void Function(String remoteDeviceId, String? fingerprint)?
+      onPeerFingerprintVerified;
+
+  String get certFingerprint => _tlsIdentity?.fingerprint ?? '';
 
   TransferEngine({
     required this.deviceId,
     required this.deviceName,
     required this.platform,
     required this.defaultSaveDir,
+    TlsIdentity? tlsIdentity,
     this.bidirectionalTurnDuration = const Duration(milliseconds: 1800),
     Future<String?> Function(FileManifest, PeerInfo)? onIncomingOffer,
     this.onOfferCancelled,
@@ -124,22 +135,66 @@ class TransferEngine {
     this.onPairRequestCancelled,
     this.onPeerDisconnected,
     this.onTextSnippetReceived,
-  }) : onIncomingOffer = onIncomingOffer ?? ((m, p) async => null);
+    this.onVerifyPeerCertificate,
+    this.onPeerFingerprintVerified,
+  })  : _tlsIdentity = tlsIdentity,
+        onIncomingOffer = onIncomingOffer ?? ((m, p) async => null);
 
   Future<int> start() async {
-    final port = await server.start();
+    _tlsIdentity ??= await TlsIdentity.generate(commonName: deviceId);
+    final port = await server.start(tlsIdentity: _tlsIdentity);
     _serverSub = server.incomingConnections.listen(_handleConnection);
     return port;
   }
 
-  /// Establishes an outbound TCP connection to [peer] and registers it with
-  /// [_listen] so incoming frames (such as pairing responses) are handled.
-  Future<PeerConnection> connectToPeer(PeerInfo peer) async {
+  Future<PeerConnection> _connectSecure(PeerInfo peer,
+      {bool isPairing = false}) async {
+    final pinned = peer.certFingerprint.isNotEmpty
+        ? peer.certFingerprint
+        : _knownPeerFingerprints[peer.deviceId];
     final conn = await PeerConnection.connect(
       peer.ip,
       peer.tcpPort,
       remoteId: peer.deviceId,
+      clientIdentity: _tlsIdentity,
+      expectedFingerprint: pinned,
+      onVerifyFingerprint: (id, actual) {
+        if (onVerifyPeerCertificate != null) {
+          return onVerifyPeerCertificate!(id, actual, isPairing: isPairing);
+        }
+        return true;
+      },
     );
+    final actualFp = conn.peerFingerprint;
+    if (actualFp != null && actualFp.isNotEmpty) {
+      _knownPeerFingerprints[peer.deviceId] = actualFp;
+      onPeerFingerprintVerified?.call(peer.deviceId, actualFp);
+    }
+    return conn;
+  }
+
+  bool _verifyInboundPeer(PeerConnection conn, String remoteId,
+      {bool isPairing = false}) {
+    final fp = conn.peerFingerprint;
+    if (fp == null || fp.isEmpty) return true;
+    final expected = _knownPeerFingerprints[remoteId];
+    if (!isPairing && expected != null && expected.isNotEmpty && expected != fp) {
+      return false;
+    }
+    if (onVerifyPeerCertificate != null &&
+        !onVerifyPeerCertificate!(remoteId, fp, isPairing: isPairing)) {
+      return false;
+    }
+    _knownPeerFingerprints[remoteId] = fp;
+    onPeerFingerprintVerified?.call(remoteId, fp);
+    return true;
+  }
+
+  /// Establishes an outbound TLS connection to [peer] and registers it with
+  /// [_listen] so incoming frames (such as pairing responses) are handled.
+  Future<PeerConnection> connectToPeer(PeerInfo peer,
+      {bool isPairing = false}) async {
+    final conn = await _connectSecure(peer, isPairing: isPairing);
     _connRemoteId[conn] = peer.deviceId;
     _listen(conn);
     return conn;
@@ -229,8 +284,7 @@ class TransferEngine {
   ) async {
     PeerConnection? conn;
     try {
-      conn = await PeerConnection.connect(target.ip, target.tcpPort,
-          remoteId: target.deviceId);
+      conn = await _connectSecure(target);
       _connRemoteId[conn] = target.deviceId;
       _connRemoteName[conn] = target.deviceName;
       _listen(conn);
@@ -455,6 +509,10 @@ class TransferEngine {
     switch (msg['type']) {
       case MsgType.hello:
         final fromId = msg['deviceId'] as String;
+        if (!_verifyInboundPeer(conn, fromId)) {
+          await conn.close();
+          break;
+        }
         final devName = msg['deviceName'] as String? ?? 'Peer';
         final remotePort = (msg['tcpPort'] as num?)?.toInt() ?? 51821;
         _connRemoteId[conn] = fromId;
@@ -485,6 +543,7 @@ class TransferEngine {
                 platform: peerPlatform,
                 ip: remoteIp,
                 tcpPort: remotePort,
+                certFingerprint: _knownPeerFingerprints[fromId] ?? '',
               ),
               conn,
               sendPeerList: false,
@@ -495,6 +554,7 @@ class TransferEngine {
               'deviceId': deviceId,
               'have': session.haveIndices,
             });
+            _emit(session, force: true);
           }
         }
 
@@ -505,6 +565,10 @@ class TransferEngine {
 
       case MsgType.pairRequest:
         final requesterId = msg['deviceId'] as String;
+        if (!_verifyInboundPeer(conn, requesterId, isPairing: true)) {
+          await conn.close();
+          break;
+        }
         final requesterName = msg['deviceName'] as String? ?? 'Unknown Device';
         final remoteIp = (conn.socket.remoteAddress).address;
         final remotePort = (msg['tcpPort'] as num?)?.toInt() ?? 51821;
@@ -522,6 +586,7 @@ class TransferEngine {
           platform: requesterPlatform,
           ip: remoteIp,
           tcpPort: remotePort,
+          certFingerprint: conn.peerFingerprint ?? '',
         );
 
         final accepted = await (onIncomingPairRequestPrompt?.call(requester) ?? Future.value(false));
@@ -780,6 +845,7 @@ class TransferEngine {
       case MsgType.cancel:
         final tId = msg['transferId'] as String?;
         if (tId != null) {
+          final keepPartial = msg['keepPartial'] as bool? ?? false;
           final session = _sessions.remove(tId);
           _pendingOffers.remove(tId);
           _inFlight.remove(tId);
@@ -788,7 +854,15 @@ class TransferEngine {
           _requestTimes.remove(tId);
           _transferSendQueues.remove(tId);
           final store = _stores.remove(tId);
-          store?.close();
+          if (keepPartial) {
+            store?.suspend();
+          } else if (store != null) {
+            store.close();
+          } else if (session != null &&
+              session.direction == TransferDirection.receiving &&
+              session.savePath.isNotEmpty) {
+            ChunkStore.deleteOrphanedFiles(session.savePath);
+          }
           unawaited(_closeSourceRaf(tId));
           _sourceFiles.remove(tId);
           _sourceReadQueues.remove(tId);
@@ -873,6 +947,20 @@ class TransferEngine {
 
   // -- common accept/reject path after manifest is fully assembled ----------
 
+  TransferSession? _findMatchingPausedReceivingSession(
+      FileManifest incoming, String senderId) {
+    for (final s in _sessions.values) {
+      if (s.direction != TransferDirection.receiving ||
+          s.status != TransferStatus.paused) {
+        continue;
+      }
+      if (ChunkStore.manifestsMatchForResume(s.manifest, incoming, senderId)) {
+        return s;
+      }
+    }
+    return null;
+  }
+
   Future<void> _acceptOffer(
     PeerConnection conn,
     FileManifest manifest,
@@ -880,8 +968,71 @@ class TransferEngine {
   ) async {
     // ── Resume path ────────────────────────────────────────────────────────
     // If a session for this transferId already exists and is paused (i.e. the
-    // connection dropped earlier but the user did NOT cancel), treat the new
-    // offer as a reconnect and resume silently without showing the dialog.
+    // connection dropped earlier but the user did NOT cancel), OR another paused
+    // receiving session matches the exact same file from the same sender
+    // (e.g. sender restarted and re-selected the same file), resume silently
+    // from existing chunks on disk.
+    final matchedPaused = _sessions[manifest.transferId] == null
+        ? _findMatchingPausedReceivingSession(manifest, senderInfo.deviceId)
+        : null;
+    if (matchedPaused != null) {
+      final oldId = matchedPaused.manifest.transferId;
+      _sessions.remove(oldId);
+      _inFlight.remove(oldId);
+      _writingChunks.remove(oldId);
+      _inFlightSources.remove(oldId);
+      _requestTimes.remove(oldId);
+      _swarms.remove(oldId);
+
+      final migrated = TransferSession(
+        manifest: manifest,
+        direction: TransferDirection.receiving,
+        savePath: matchedPaused.savePath,
+        haveBitset: Uint8List.fromList(matchedPaused.haveBitset),
+        status: TransferStatus.transferring,
+      )..recalculateBytesTransferred();
+      _sessions[manifest.transferId] = migrated;
+
+      matchedPaused.status = TransferStatus.cancelled;
+      _emit(matchedPaused, force: true);
+
+      final store = await ChunkStore.open(
+        manifest,
+        migrated.savePath,
+        preserveBitset: migrated.haveBitset,
+      );
+      _stores[manifest.transferId] = store;
+
+      final swarm = SwarmCoordinator(manifest.transferId);
+      _swarms[manifest.transferId] = swarm;
+      swarm.addPeer(senderInfo, conn,
+          isSeed: true, chunkCount: manifest.chunkCount, sendPeerList: false);
+      _connRemoteId[conn] = senderInfo.deviceId;
+
+      conn.sendJson({
+        'type': MsgType.offerAccept,
+        'transferId': manifest.transferId,
+        'deviceId': deviceId,
+        'tcpPort': server.port,
+        'have': store.haveIndices,
+      });
+
+      if (store.isComplete) {
+        await store.finalize();
+        migrated.status = TransferStatus.completed;
+        _maybeStopPumpTimer();
+        _emit(migrated, force: true);
+        _refreshTurnState(senderInfo.deviceId);
+        return;
+      }
+
+      _startPumpTimer();
+      _emit(migrated, force: true);
+      _refreshTurnState(senderInfo.deviceId);
+      _pump(manifest.transferId);
+      return;
+    }
+
     final existingSession = _sessions[manifest.transferId];
     if (existingSession != null &&
         existingSession.status == TransferStatus.paused) {
@@ -930,7 +1081,13 @@ class TransferEngine {
       return;
     }
 
-    // ── Fresh-offer path ───────────────────────────────────────────────────
+    // ── Fresh-offer path (with on-disk partial match resume) ──────────────
+    final diskMatch = await ChunkStore.findMatchingIncomplete(
+      Directory(defaultSaveDir),
+      manifest,
+      senderInfo.deviceId,
+    );
+
     final chosenPath = await onIncomingOffer(manifest, senderInfo);
     if (chosenPath == null) {
       conn.sendJson({
@@ -941,13 +1098,18 @@ class TransferEngine {
       return;
     }
 
-    final store = await ChunkStore.open(manifest, chosenPath);
+    final targetPath = diskMatch?.savePath ?? chosenPath;
+    final store = await ChunkStore.open(
+      manifest,
+      targetPath,
+      preserveBitset: diskMatch?.haveBitset,
+    );
     _stores[manifest.transferId] = store;
 
     final session = TransferSession(
       manifest: manifest,
       direction: TransferDirection.receiving,
-      savePath: chosenPath,
+      savePath: targetPath,
       haveBitset: store.haveBitset,
       status: TransferStatus.transferring,
     );
@@ -1037,6 +1199,7 @@ class TransferEngine {
           platform: DevicePlatform.unknown,
           ip: remoteIp,
           tcpPort: (msg['tcpPort'] as num?)?.toInt() ?? 51821,
+          certFingerprint: _knownPeerFingerprints[devId] ?? '',
         ),
         conn,
         sendPeerList: false,
@@ -1132,8 +1295,7 @@ class TransferEngine {
         continue;
       }
       try {
-        final conn = await PeerConnection.connect(info.ip, info.tcpPort,
-            remoteId: info.deviceId);
+        final conn = await _connectSecure(info);
         _connRemoteId[conn] = info.deviceId;
         _listen(conn);
         conn.sendJson({
@@ -1153,6 +1315,7 @@ class TransferEngine {
             'deviceId': deviceId,
             'have': mine.haveIndices,
           });
+          _emit(mine, force: true);
         }
       } catch (_) {
         // Peer may have left; ignore and rely on future gossip.
@@ -2007,11 +2170,7 @@ class TransferEngine {
     if (swarm.connectionFor(senderPeer.deviceId) != null) return;
 
     try {
-      final conn = await PeerConnection.connect(
-        senderPeer.ip,
-        senderPeer.tcpPort,
-        remoteId: senderPeer.deviceId,
-      );
+      final conn = await _connectSecure(senderPeer);
       _connRemoteId[conn] = senderPeer.deviceId;
       _listen(conn);
 
@@ -2041,6 +2200,19 @@ class TransferEngine {
     } catch (_) {}
   }
 
+  /// Restores an interrupted (paused) transfer session loaded from disk after
+  /// an app restart so the user can resume or cancel it cleanly.
+  void restorePausedSession(TransferSession session, {File? sourceFile}) {
+    final tId = session.manifest.transferId;
+    if (_sessions.containsKey(tId)) return;
+    session.status = TransferStatus.paused;
+    _sessions[tId] = session;
+    if (sourceFile != null) {
+      _sourceFiles[tId] = sourceFile;
+    }
+    _emit(session, force: true);
+  }
+
   /// Removes a completed or failed session locally without sending
   /// [MsgType.cancel] to remote peers.
   void dismissTransfer(String transferId) {
@@ -2063,7 +2235,7 @@ class TransferEngine {
     _refreshAllTurnStates();
   }
 
-  void cancelTransfer(String transferId) {
+  void cancelTransfer(String transferId, {bool deletePartialFiles = true}) {
     final session = _sessions[transferId];
     if (session == null) return;
 
@@ -2088,6 +2260,7 @@ class TransferEngine {
         conn.sendJson({
           'type': MsgType.cancel,
           'transferId': transferId,
+          'keepPartial': !deletePartialFiles,
         });
       } catch (_) {}
     }
@@ -2101,13 +2274,16 @@ class TransferEngine {
 
     final store = _stores.remove(transferId);
     if (store != null) {
-      // Active session: close() deletes .tmp + .swarmdrop.
-      store.close();
-    } else if (session.direction == TransferDirection.receiving &&
+      if (deletePartialFiles) {
+        store.close();
+      } else {
+        // Keep .tmp and .swarmdrop on disk so re-sending the same file resumes
+        // from already-received chunks instead of restarting from 0%.
+        store.suspend();
+      }
+    } else if (deletePartialFiles &&
+        session.direction == TransferDirection.receiving &&
         session.savePath.isNotEmpty) {
-      // Paused session: the store was already removed from _stores during
-      // suspend(), but the .tmp and .swarmdrop files are still on disk.
-      // Delete them explicitly so no debris is left.
       ChunkStore.deleteOrphanedFiles(session.savePath);
     }
 
@@ -2141,6 +2317,8 @@ class TransferEngine {
   void _emit(TransferSession session, {bool force = false}) {
     if (_updates.isClosed) return;
     final now = DateTime.now();
+    final tId = session.manifest.transferId;
+    session.swarmPeerCount = _swarms[tId]?.swarmSize ?? 0;
     if (session.status == TransferStatus.transferring) {
       session.updateSpeedSample(now);
     } else if (session.status == TransferStatus.paused ||
@@ -2149,7 +2327,6 @@ class TransferEngine {
         session.status == TransferStatus.failed) {
       session.resetMetrics();
     }
-    final tId = session.manifest.transferId;
     final lastTime = _lastEmitTimes[tId];
 
     if (force ||

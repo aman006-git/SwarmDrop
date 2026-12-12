@@ -20,6 +20,7 @@ class DiscoveryService {
   final String deviceName;
   final DevicePlatform platform;
   final int tcpPort;
+  final String certFingerprint;
 
   RawDatagramSocket? _socket;
   Timer? _announceTimer;
@@ -42,6 +43,7 @@ class DiscoveryService {
     required this.deviceName,
     required this.platform,
     required this.tcpPort,
+    this.certFingerprint = '',
   });
 
   /// Live list of currently-visible peers.
@@ -162,6 +164,7 @@ class DiscoveryService {
         'deviceName': deviceName,
         'platform': platform.name,
         'tcpPort': tcpPort,
+        if (certFingerprint.isNotEmpty) 'certFp': certFingerprint,
       }));
       _socket?.send(payload, InternetAddress(targetIp), discoveryPort);
     } catch (_) {}
@@ -188,6 +191,9 @@ class DiscoveryService {
       platform: peer.platform != DevicePlatform.unknown ? peer.platform : (existing?.platform ?? DevicePlatform.unknown),
       ip: peer.ip.isNotEmpty ? peer.ip : (existing?.ip ?? ''),
       tcpPort: validPort,
+      certFingerprint: peer.certFingerprint.isNotEmpty
+          ? peer.certFingerprint
+          : (existing?.certFingerprint ?? ''),
       lastSeen: DateTime.now(),
     );
     _peers[peer.deviceId] = updated;
@@ -239,6 +245,7 @@ class DiscoveryService {
         'deviceName': deviceName,
         'platform': platform.name,
         'tcpPort': tcpPort,
+        if (certFingerprint.isNotEmpty) 'certFp': certFingerprint,
       }));
 
       // 1. Global broadcast

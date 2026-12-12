@@ -64,14 +64,19 @@ class ChunkStore {
   /// Opens (creating or resuming) storage for [manifest] at [destinationPath].
   /// All writes go to [destinationPath].tmp until [finalize] is called.
   static Future<ChunkStore> open(
-      FileManifest manifest, String destinationPath) {
+      FileManifest manifest, String destinationPath,
+      {Uint8List? preserveBitset}) {
     return _withPathLock(destinationPath, () async {
       final destination = File(destinationPath);
       final tmpFile = _tmpFor(destination);
       final sidecar = _sidecarFor(tmpFile);
       Uint8List bitset = Uint8List(manifest.chunkCount);
 
-      if (await tmpFile.exists() && await sidecar.exists()) {
+      if (preserveBitset != null &&
+          preserveBitset.length == manifest.chunkCount &&
+          await tmpFile.exists()) {
+        bitset = Uint8List.fromList(preserveBitset);
+      } else if (await tmpFile.exists() && await sidecar.exists()) {
         // Resume path: trust the sidecar's bitset if it matches this manifest.
         try {
           final saved =
@@ -150,7 +155,7 @@ class ChunkStore {
       await _raf.writeFrom(bytes);
       haveBitset[index] = 1;
       _writesSincePersist++;
-      if (isComplete || _writesSincePersist >= 100) {
+      if (isComplete || _writesSincePersist >= 16) {
         _writesSincePersist = 0;
         await _persistState();
       }
@@ -168,6 +173,7 @@ class ChunkStore {
         'transferId': manifest.transferId,
         'fileName': manifest.fileName,
         'have': haveBitset.toList(),
+        'manifest': manifest.toJson(),
       }));
     } catch (_) {}
   }
@@ -307,5 +313,135 @@ class ChunkStore {
         try { await sidecar.delete(); } catch (_) {}
       }
     });
+  }
+
+  static Future<void> waitForPendingOps([Directory? rootDir]) async {
+    final prefix = rootDir?.path;
+    while (true) {
+      final active = <Future<void>>[];
+      for (final entry in _pathLocks.entries) {
+        if (prefix == null || entry.key.startsWith(prefix)) {
+          active.add(entry.value);
+        }
+      }
+      if (active.isEmpty) break;
+      await Future.wait(active.map((f) => f.catchError((_) {})));
+    }
+  }
+
+  /// Scans [rootDir] recursively for unfinished `<dest>.tmp` + `.swarmdrop`
+  /// sidecar pairs saved before a pause or app exit so they can be restored
+  /// into the transfer list and resumed after restart.
+  static Future<
+          List<({FileManifest manifest, String savePath, Uint8List haveBitset})>>
+      scanIncompleteInDir(Directory rootDir) async {
+    await waitForPendingOps(rootDir);
+    if (!await rootDir.exists()) return const [];
+    final found =
+        <({FileManifest manifest, String savePath, Uint8List haveBitset})>[];
+    final seenIds = <String>{};
+
+    await for (final entity
+        in rootDir.list(recursive: true, followLinks: false)) {
+      if (entity is! File) continue;
+      if (!entity.path.endsWith('.tmp.swarmdrop')) continue;
+
+      final tmpPath =
+          entity.path.substring(0, entity.path.length - '.swarmdrop'.length);
+      final destPath = tmpPath.substring(0, tmpPath.length - '.tmp'.length);
+      if (!await File(tmpPath).exists()) continue;
+
+      try {
+        final raw = jsonDecode(await entity.readAsString());
+        if (raw is! Map<String, dynamic>) continue;
+        final rawManifest = raw['manifest'];
+        final rawHave = raw['have'];
+        if (rawManifest is! Map || rawHave is! List) continue;
+        final manifest =
+            FileManifest.fromJson(Map<String, dynamic>.from(rawManifest));
+        if (manifest.transferId.isEmpty ||
+            rawHave.length != manifest.chunkCount) {
+          continue;
+        }
+        final bitset = Uint8List.fromList(List<int>.from(rawHave));
+        if (!bitset.contains(0)) {
+          // Already 100% received before crash/exit — finalize cleanly.
+          final store = await ChunkStore.open(manifest, destPath);
+          if (store.isComplete) {
+            await store.finalize();
+          } else {
+            await store.suspend();
+          }
+          continue;
+        }
+        if (seenIds.add(manifest.transferId)) {
+          found.add((
+            manifest: manifest,
+            savePath: destPath,
+            haveBitset: bitset,
+          ));
+        }
+      } catch (_) {
+        // Skip malformed or legacy partial sidecars.
+      }
+    }
+    return found;
+  }
+
+  /// Checks whether a previously saved [prev] manifest represents the exact
+  /// same file from [senderId] as [incoming] so partial `.tmp` chunks can be
+  /// safely reused even if the sender assigned a new transferId.
+  static bool manifestsMatchForResume(
+    FileManifest prev,
+    FileManifest incoming,
+    String senderId,
+  ) {
+    if (prev.senderId != senderId && prev.senderId != incoming.senderId) {
+      return false;
+    }
+    if (prev.fileName != incoming.fileName ||
+        prev.fileSize != incoming.fileSize ||
+        prev.chunkSize != incoming.chunkSize ||
+        prev.chunkCount != incoming.chunkCount) {
+      return false;
+    }
+    if (prev.fileSha256.isNotEmpty &&
+        incoming.fileSha256.isNotEmpty &&
+        prev.fileSha256 != incoming.fileSha256) {
+      return false;
+    }
+    if (prev.chunks.isNotEmpty && incoming.chunks.isNotEmpty) {
+      final hPrev0 = prev.chunks.first.sha256;
+      final hIn0 = incoming.chunks.first.sha256;
+      if (hPrev0.isNotEmpty && hIn0.isNotEmpty && hPrev0 != hIn0) {
+        return false;
+      }
+      final hPrevLast = prev.chunks.last.sha256;
+      final hInLast = incoming.chunks.last.sha256;
+      if (hPrevLast.isNotEmpty &&
+          hInLast.isNotEmpty &&
+          hPrevLast != hInLast) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Finds the first unfinished on-disk `.tmp` + `.swarmdrop` pair inside
+  /// [rootDir] that matches [incoming] from [senderId].
+  static Future<
+          ({FileManifest manifest, String savePath, Uint8List haveBitset})?>
+      findMatchingIncomplete(
+    Directory rootDir,
+    FileManifest incoming,
+    String senderId,
+  ) async {
+    final all = await scanIncompleteInDir(rootDir);
+    for (final entry in all) {
+      if (manifestsMatchForResume(entry.manifest, incoming, senderId)) {
+        return entry;
+      }
+    }
+    return null;
   }
 }

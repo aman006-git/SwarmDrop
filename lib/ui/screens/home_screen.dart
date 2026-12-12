@@ -11,6 +11,7 @@ import '../../core/models/file_manifest.dart';
 import '../../core/models/peer_info.dart';
 import '../../core/models/text_snippet.dart';
 import '../../core/models/transfer_session.dart';
+import '../../core/network/tls_identity.dart';
 import '../../services/transfer_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cobalt_waves_background.dart';
@@ -36,6 +37,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final Set<String> _cancelledPairIds = {};
 
   bool _draggingWindow = false;
+  bool _groupSelectMode = false;
   String? _hoveredDropPeerId;
   final Set<String> _expandedBatches = {};
   final Map<String, GlobalKey> _peerTileKeys = {};
@@ -53,7 +55,48 @@ class _HomeScreenState extends State<HomeScreen> {
       svc.onOfferCancelledPrompt = _handleOfferCancelled;
       svc.onIncomingPairRequestPrompt = _showIncomingPairRequestDialog;
       svc.onPairRequestCancelledPrompt = _handlePairRequestCancelled;
+      svc.onSecurityWarning = _showSecurityWarningDialog;
     });
+  }
+
+  void _showSecurityWarningDialog(
+      String peerName, String expectedFp, String actualFp) {
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        title: const Row(
+          children: [
+            Icon(Icons.gpp_bad_rounded, color: AppTheme.danger, size: 22),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Certificate Changed',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: AppTheme.cardTextPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          '$peerName presented a different TLS certificate than previously pinned.\n\n'
+          'Expected: ${TlsIdentity.formatShortFingerprint(expectedFp)}\n'
+          'Received: ${TlsIdentity.formatShortFingerprint(actualFp)}\n\n'
+          'Connection was blocked to protect against tampering. If you reinstalled the app on $peerName, disconnect and pair again.',
+          style: const TextStyle(color: AppTheme.textSecondary, fontSize: 13),
+        ),
+        actions: [
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _removeDialogRoute(Route<dynamic>? route) {
@@ -291,11 +334,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return result ?? const IncomingOfferDecision(accepted: false);
   }
 
-  List<PeerInfo> _connectedTargets(TransferService svc) => svc.peers
-      .where((p) =>
-          svc.peerConnectionStatus[p.deviceId] ==
-          PeerConnectionState.connected)
-      .toList();
+  List<PeerInfo> _connectedTargets(TransferService svc) => svc.activeSendTargets;
 
   Future<void> _pickAndSend(TransferService svc,
       {List<PeerInfo>? overrideTargets}) async {
@@ -609,6 +648,30 @@ class _HomeScreenState extends State<HomeScreen> {
                                     color: AppTheme.textMuted,
                                   ),
                                 ),
+                                if ((svc.peerFingerprintFor(peer.deviceId) ?? '')
+                                    .isNotEmpty)
+                                  Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.lock_outline_rounded,
+                                        size: 11,
+                                        color: AppTheme.success,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Expanded(
+                                        child: Text(
+                                          'TLS · ${TlsIdentity.formatShortFingerprint(svc.peerFingerprintFor(peer.deviceId)!)}',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            color: AppTheme.success,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                               ],
                             ),
                           ),
@@ -780,6 +843,11 @@ class _HomeScreenState extends State<HomeScreen> {
         }
 
         final canSend = _canSend(svc);
+        final sendTargetCount = _connectedTargets(svc).length;
+        final hasIdlePeers = svc.peers.any((p) =>
+            _peerState(svc, p.deviceId) == PeerConnectionState.idle);
+        final showGroupToggle =
+            svc.connectedPeers.length >= 2 || _groupSelectMode;
 
         return Scaffold(
           backgroundColor: AppTheme.bg,
@@ -799,6 +867,17 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
             actions: [
+              IconButton(
+                tooltip: Platform.isWindows
+                    ? 'System tray & receive settings'
+                    : 'Background & receive settings',
+                onPressed: () => _showBackgroundSettingsSheet(svc),
+                icon: const Icon(
+                  Icons.settings_rounded,
+                  color: AppTheme.textSecondary,
+                  size: 21,
+                ),
+              ),
               Padding(
                 padding: const EdgeInsets.only(right: 16),
                 child: Center(
@@ -939,12 +1018,20 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                     icon: Icon(
-                      Icons.arrow_upward_rounded,
+                      sendTargetCount >= 2
+                          ? Icons.hub_rounded
+                          : Icons.arrow_upward_rounded,
                       color: canSend ? Colors.white : AppTheme.textMuted,
                       size: 18,
                     ),
                     label: Text(
-                      canSend ? 'Send files' : 'Select device',
+                      canSend
+                          ? (svc.selectedTargetIds.isNotEmpty
+                              ? 'Group Send ($sendTargetCount)'
+                              : (sendTargetCount >= 2
+                                  ? 'Send to all ($sendTargetCount)'
+                                  : 'Send files'))
+                          : 'Select device',
                       style: TextStyle(
                         color: canSend ? Colors.white : AppTheme.textMuted,
                         fontWeight: FontWeight.w600,
@@ -980,31 +1067,139 @@ class _HomeScreenState extends State<HomeScreen> {
                         title: 'NEARBY DEVICES',
                         trailing: svc.peers.isEmpty
                             ? null
-                            : Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 7, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: AppTheme.surfaceAlt,
-                                  borderRadius: BorderRadius.circular(10),
-                                  border: Border.all(
-                                      color: AppTheme.border, width: 1.0),
-                                ),
-                                child: Text(
-                                  '${svc.peers.length}',
-                                  style: const TextStyle(
-                                    color: AppTheme.textSecondary,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
+                            : Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (hasIdlePeers && svc.peers.length >= 2) ...[
+                                    TextButton(
+                                      style: TextButton.styleFrom(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 8, vertical: 2),
+                                        minimumSize: Size.zero,
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      onPressed: svc.connectAllIdlePeers,
+                                      child: const Text(
+                                        'Pair All',
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color: AppTheme.accentLight,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                  ],
+                                  if (showGroupToggle) ...[
+                                    InkWell(
+                                      borderRadius: BorderRadius.circular(10),
+                                      onTap: () {
+                                        setState(() {
+                                          _groupSelectMode = !_groupSelectMode;
+                                          if (!_groupSelectMode) {
+                                            svc.clearSelectedTargets();
+                                          }
+                                        });
+                                      },
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 8, vertical: 3),
+                                        decoration: BoxDecoration(
+                                          color: _groupSelectMode
+                                              ? AppTheme.accent
+                                                  .withValues(alpha: 0.18)
+                                              : AppTheme.surfaceAlt,
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                          border: Border.all(
+                                            color: _groupSelectMode
+                                                ? AppTheme.accentLight
+                                                : AppTheme.border,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          _groupSelectMode
+                                              ? 'Done'
+                                              : 'Group Select',
+                                          style: TextStyle(
+                                            color: _groupSelectMode
+                                                ? AppTheme.accentLight
+                                                : AppTheme.textSecondary,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                  ],
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 7, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: AppTheme.surfaceAlt,
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                          color: AppTheme.border, width: 1.0),
+                                    ),
+                                    child: Text(
+                                      '${svc.peers.length}',
+                                      style: const TextStyle(
+                                        color: AppTheme.textSecondary,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
                                   ),
-                                ),
+                                ],
                               ),
                       ),
+                      if (_groupSelectMode && svc.connectedPeers.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                svc.selectedTargetIds.isEmpty
+                                    ? 'Tap paired devices to pick targets (empty = all)'
+                                    : '${svc.selectedTargetIds.length} selected — receivers swarm chunks P2P',
+                                style: const TextStyle(
+                                  color: AppTheme.textMuted,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 2),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: svc.selectedTargetIds.length ==
+                                      svc.connectedPeers.length
+                                  ? svc.clearSelectedTargets
+                                  : svc.selectAllConnectedTargets,
+                              child: Text(
+                                svc.selectedTargetIds.length ==
+                                        svc.connectedPeers.length
+                                    ? 'Clear'
+                                    : 'Select All',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                       const SizedBox(height: 8),
                       if (svc.peers.isEmpty)
                         const _EmptyPeersHint()
                       else
                         ...svc.peers.map((p) {
                           final peerState = _peerState(svc, p.deviceId);
+                          final isConnected =
+                              peerState == PeerConnectionState.connected;
                           final tileKey = _peerTileKeys.putIfAbsent(
                             p.deviceId,
                             GlobalKey.new,
@@ -1014,11 +1209,24 @@ class _HomeScreenState extends State<HomeScreen> {
                             child: PeerTile(
                               key: tileKey,
                               peer: p,
-                              selected: false,
+                              selected: svc.isTargetSelected(p.deviceId),
+                              selectionMode: _groupSelectMode,
                               connectionState: peerState,
                               autoAccept: svc.isPeerAutoAccepted(p.deviceId),
                               dropHovered: _hoveredDropPeerId == p.deviceId,
-                              onTap: () => _onSendPeerTap(svc, p),
+                              onTap: () {
+                                if (_groupSelectMode && isConnected) {
+                                  svc.toggleTargetSelection(p.deviceId);
+                                } else {
+                                  _onSendPeerTap(svc, p);
+                                }
+                              },
+                              onLongPress: isConnected
+                                  ? () {
+                                      setState(() => _groupSelectMode = true);
+                                      svc.toggleTargetSelection(p.deviceId);
+                                    }
+                                  : null,
                             ),
                           );
                         }),
@@ -1343,6 +1551,121 @@ class _HomeScreenState extends State<HomeScreen> {
         await _sendDroppedPaths(svc, paths, _connectedTargets(svc));
       },
       child: child,
+    );
+  }
+
+  void _showBackgroundSettingsSheet(TransferService svc) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppTheme.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final isWin = Platform.isWindows;
+          return SafeArea(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 480),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 36,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: AppTheme.border,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    const Text(
+                      'Background & Receive Settings',
+                      style: TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 16,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    const Divider(),
+                    SwitchListTile(
+                      secondary: Icon(
+                        isWin
+                            ? Icons.picture_in_picture_alt_rounded
+                            : Icons.notifications_active_outlined,
+                        color: svc.backgroundModeEnabled
+                            ? AppTheme.accentLight
+                            : AppTheme.textSecondary,
+                      ),
+                      title: Text(
+                        isWin
+                            ? 'System Tray Icon'
+                            : 'Background Foreground Service',
+                      ),
+                      subtitle: Text(
+                        isWin
+                            ? 'Show a quick-status icon in the tray while running (closing exits SwarmDrop)'
+                            : 'Keeps transfers alive when switching apps (closing stops it)',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      value: svc.backgroundModeEnabled,
+                      activeThumbColor: AppTheme.accent,
+                      onChanged: (enabled) {
+                        svc.setBackgroundMode(enabled);
+                        setSheetState(() {});
+                      },
+                    ),
+                    SwitchListTile(
+                      secondary: Icon(
+                        Icons.download_rounded,
+                        color: svc.receiveModeEnabled
+                            ? AppTheme.success
+                            : AppTheme.textSecondary,
+                      ),
+                      title: const Text('Allow Incoming Files'),
+                      subtitle: const Text(
+                        'Accept file offers from nearby devices',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                      value: svc.receiveModeEnabled,
+                      activeThumbColor: AppTheme.accent,
+                      onChanged: (enabled) {
+                        svc.setReceiveMode(enabled);
+                        setSheetState(() {});
+                      },
+                    ),
+                    if (svc.localCertFingerprint.isNotEmpty) ...[
+                      const Divider(),
+                      ListTile(
+                        leading: const Icon(
+                          Icons.verified_user_outlined,
+                          color: AppTheme.success,
+                        ),
+                        title: const Text('Device TLS Fingerprint'),
+                        subtitle: Text(
+                          TlsIdentity.formatShortFingerprint(
+                              svc.localCertFingerprint),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppTheme.success,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
     );
   }
 

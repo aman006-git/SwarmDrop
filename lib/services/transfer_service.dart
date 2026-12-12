@@ -15,8 +15,11 @@ import '../core/models/transfer_session.dart';
 import '../core/network/discovery_service.dart';
 import '../core/network/peer_connection.dart';
 import '../core/network/protocol.dart';
+import '../core/network/tls_identity.dart';
+import '../core/storage/chunk_store.dart';
 import '../core/transfer/transfer_engine.dart';
 import '../ui/widgets/peer_tile.dart';
+import 'background_service.dart';
 
 const _uuid = Uuid();
 
@@ -53,8 +56,15 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
   final List<TextSnippetItem> snippets = [];
 
   bool receiveModeEnabled = true;
+  bool backgroundModeEnabled = true;
+  final BackgroundPlatformBridge _backgroundBridge = BackgroundPlatformBridge();
+  bool? _lastBgEnabled;
+  int? _lastBgActiveCount;
+  bool _notifPermRequested = false;
   final Set<String> allowedReceivePeerIds = {};
   final Set<String> autoAcceptPeerIds = {};
+  final Map<String, String> trustedPeerFingerprints = {};
+  Timer? _pendingSendsSaveTimer;
   final Map<String, Future<bool>> _batchDecisions = {};
   final Map<String, Timer> _batchExpiryTimers = {};
 
@@ -63,12 +73,18 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
   void Function(String transferId)? onOfferCancelledPrompt;
   Future<bool> Function(PeerInfo requester)? onIncomingPairRequestPrompt;
   void Function(String requesterDeviceId)? onPairRequestCancelledPrompt;
+  void Function(String peerName, String expectedFp, String actualFp)?
+      onSecurityWarning;
 
   /// Active TCP connections to paired peers.
   final Map<String, PeerConnection> activePeerConnections = {};
 
   /// Peers that have been verified/paired via a TCP handshake.
   final Map<String, PeerConnectionState> peerConnectionStatus = {};
+
+  /// Optional explicit subset of connected peer deviceIds selected for
+  /// One-to-Many / Group Drop broadcasts (empty = all connected peers).
+  final Set<String> selectedTargetIds = {};
 
   bool _ready = false;
   bool get isReady => _ready;
@@ -148,16 +164,141 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<File?> _prefsFile() async {
+  Future<Directory?> _appSupportDir() async {
     try {
       final dir = await getApplicationSupportDirectory();
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
-      return File(p.join(dir.path, 'swarmdrop_prefs.json'));
+      return dir;
     } catch (_) {
       return null;
     }
+  }
+
+  Future<File?> _prefsFile() async {
+    final dir = await _appSupportDir();
+    if (dir == null) return null;
+    return File(p.join(dir.path, 'swarmdrop_prefs.json'));
+  }
+
+  Future<File?> _pendingSendsFile() async {
+    final dir = await _appSupportDir();
+    if (dir == null) return null;
+    return File(p.join(dir.path, 'pending_sends.json'));
+  }
+
+  /// Persists unfinished outgoing [TransferSession] entries to [file] so
+  /// paused/interrupted sends reappear ready to resume after an app restart.
+  static Future<void> savePendingSendsToFile(
+    File file,
+    Iterable<TransferSession> allSessions,
+  ) async {
+    final records = <Map<String, dynamic>>[];
+    for (final s in allSessions) {
+      if (s.direction != TransferDirection.sending) continue;
+      if (s.status == TransferStatus.completed ||
+          s.status == TransferStatus.cancelled ||
+          s.savePath.isEmpty) {
+        continue;
+      }
+      records.add({
+        'manifest': s.manifest.toJson(),
+        'sourcePath': s.savePath,
+        'targetPeerIds': s.targetPeerIds.toList(),
+        'userPaused': s.userPaused,
+        'peerHaveMap': {
+          for (final e in s.peerHaveMap.entries) e.key: e.value.toList(),
+        },
+      });
+    }
+    try {
+      if (records.isEmpty) {
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } else {
+        await file.writeAsString(jsonEncode(records), flush: true);
+      }
+    } catch (_) {}
+  }
+
+  static Future<List<TransferSession>> loadPendingSendsFromFile(
+      File file) async {
+    if (!await file.exists()) return const [];
+    try {
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! List) return const [];
+      final restored = <TransferSession>[];
+      for (final raw in decoded) {
+        if (raw is! Map) continue;
+        final map = Map<String, dynamic>.from(raw);
+        final rawManifest = map['manifest'];
+        final sourcePath = map['sourcePath'];
+        if (rawManifest is! Map || sourcePath is! String || sourcePath.isEmpty) {
+          continue;
+        }
+        if (!File(sourcePath).existsSync()) continue;
+
+        final manifest =
+            FileManifest.fromJson(Map<String, dynamic>.from(rawManifest));
+        final session = TransferSession(
+          manifest: manifest,
+          direction: TransferDirection.sending,
+          savePath: sourcePath,
+          status: TransferStatus.paused,
+          userPaused: true,
+        );
+        for (int i = 0; i < session.haveBitset.length; i++) {
+          session.haveBitset[i] = 1;
+        }
+        final rawTargets = map['targetPeerIds'];
+        if (rawTargets is List) {
+          session.targetPeerIds.addAll(rawTargets.whereType<String>());
+        }
+        final rawPeerHave = map['peerHaveMap'];
+        if (rawPeerHave is Map) {
+          int maxPeerBytes = 0;
+          for (final e in rawPeerHave.entries) {
+            if (e.key is! String || e.value is! List) continue;
+            final set = (e.value as List).whereType<num>().map((n) => n.toInt()).toSet();
+            session.peerHaveMap[e.key as String] = set;
+            int bytes = 0;
+            for (final idx in set) {
+              if (idx >= 0 && idx < manifest.chunks.length) {
+                bytes += manifest.chunks[idx].length;
+              }
+            }
+            if (bytes > maxPeerBytes) maxPeerBytes = bytes;
+          }
+          session.bytesTransferred = maxPeerBytes;
+        }
+        restored.add(session);
+      }
+      return restored;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  void _scheduleSavePendingSends() {
+    _pendingSendsSaveTimer?.cancel();
+    _pendingSendsSaveTimer = Timer(const Duration(milliseconds: 250), () {
+      _pendingSendsSaveTimer = null;
+      unawaited(_flushPendingSends());
+    });
+  }
+
+  Future<void> _flushPendingSends() async {
+    final file = await _pendingSendsFile();
+    if (file == null) return;
+    await savePendingSendsToFile(file, sessions.values);
+  }
+
+  void _savePendingSendsSyncIfNeeded() {
+    _pendingSendsSaveTimer?.cancel();
+    _pendingSendsSaveTimer = null;
+    unawaited(_flushPendingSends());
   }
 
   Future<String?> _loadPrefs() async {
@@ -171,6 +312,19 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
           autoAcceptPeerIds
             ..clear()
             ..addAll(rawAuto.whereType<String>());
+        }
+        final rawPins = decoded['trustedPeerFingerprints'];
+        if (rawPins is Map) {
+          trustedPeerFingerprints.clear();
+          for (final e in rawPins.entries) {
+            if (e.key is String && e.value is String && (e.value as String).isNotEmpty) {
+              trustedPeerFingerprints[e.key as String] = e.value as String;
+            }
+          }
+        }
+        final savedBg = decoded['backgroundModeEnabled'];
+        if (savedBg is bool) {
+          backgroundModeEnabled = savedBg;
         }
         final savedId = decoded['deviceId'];
         if (savedId is String && savedId.isNotEmpty) {
@@ -189,6 +343,8 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         jsonEncode({
           'deviceId': deviceId,
           'autoAcceptPeerIds': autoAcceptPeerIds.toList(),
+          'trustedPeerFingerprints': trustedPeerFingerprints,
+          'backgroundModeEnabled': backgroundModeEnabled,
         }),
         flush: true,
       );
@@ -213,7 +369,25 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         unawaited(_savePrefs());
       }
 
+      _backgroundBridge.init(
+        onUserStoppedFromSystem: () {
+          setBackgroundMode(false);
+        },
+        onAppClosed: shutdownForClose,
+      );
+      if (backgroundModeEnabled && Platform.isAndroid && !_notifPermRequested) {
+        _notifPermRequested = true;
+        unawaited(_backgroundBridge.requestNotificationPermissionIfNeeded());
+      }
+      _syncBackgroundService(force: true);
+
       final saveDir = await _resolveSaveDir();
+      if (_disposed) return;
+
+      final supportDir = await _appSupportDir();
+      final tlsIdentity = supportDir != null
+          ? await TlsIdentity.loadOrCreate(supportDir, commonName: deviceId)
+          : await TlsIdentity.generate(commonName: deviceId);
       if (_disposed) return;
 
       _engine = TransferEngine(
@@ -221,6 +395,29 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         deviceName: deviceName,
         platform: platform,
         defaultSaveDir: saveDir.path,
+        tlsIdentity: tlsIdentity,
+        onVerifyPeerCertificate: (peerId, actualFp, {isPairing = false}) {
+          final pinned = trustedPeerFingerprints[peerId];
+          if (!isPairing && pinned != null && pinned.isNotEmpty && pinned != actualFp) {
+            final peerName = peers
+                    .where((p) => p.deviceId == peerId)
+                    .map((p) => p.deviceName)
+                    .firstOrNull ??
+                peerId;
+            Future.microtask(() {
+              onSecurityWarning?.call(peerName, pinned, actualFp);
+            });
+            return false;
+          }
+          return true;
+        },
+        onPeerFingerprintVerified: (peerId, fp) {
+          if (fp == null || fp.isEmpty) return;
+          if (!trustedPeerFingerprints.containsKey(peerId)) {
+            trustedPeerFingerprints[peerId] = fp;
+            unawaited(_savePrefs());
+          }
+        },
         onTextSnippetReceived: (snippet) {
           snippets.insert(0, snippet);
           if (snippets.length > 50) {
@@ -267,6 +464,11 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
             _clearFailedTimer(remoteId);
             peerConnectionStatus[remoteId] = PeerConnectionState.connected;
             allowedReceivePeerIds.add(remoteId);
+            final fp = activePeerConnections[remoteId]?.peerFingerprint;
+            if (fp != null && fp.isNotEmpty) {
+              trustedPeerFingerprints[remoteId] = fp;
+              unawaited(_savePrefs());
+            }
           } else {
             _markPeerFailed(remoteId);
             activePeerConnections.remove(remoteId)?.close();
@@ -284,6 +486,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
           peerConnectionStatus[remoteId] = PeerConnectionState.idle;
           activePeerConnections.remove(remoteId)?.close();
           allowedReceivePeerIds.remove(remoteId);
+          selectedTargetIds.remove(remoteId);
           notifyListeners();
         },
         onIncomingOffer: (manifest, from) async {
@@ -329,15 +532,21 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         // Notify full tree whenever status transitions (including remote
         // pause <-> transferring).
         if (prevStatus != session.status) {
+          _scheduleSavePendingSends();
           notifyListeners();
+        } else if (session.direction == TransferDirection.sending) {
+          _scheduleSavePendingSends();
         }
       });
+
+      await _restoreInterruptedTransfers(saveDir);
 
       _discovery = DiscoveryService(
         deviceId: deviceId,
         deviceName: deviceName,
         platform: platform,
         tcpPort: port,
+        certFingerprint: _engine!.certFingerprint,
       );
       _discovery!.isPeerConnected = (id) =>
           peerConnectionStatus[id] == PeerConnectionState.connected ||
@@ -347,6 +556,8 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         final currentPeerIds = updatedPeers.map((p) => p.deviceId).toSet();
         peerConnectionStatus.removeWhere((id, status) =>
             !currentPeerIds.contains(id) && !activePeerConnections.containsKey(id));
+        selectedTargetIds.removeWhere(
+            (id) => peerConnectionStatus[id] != PeerConnectionState.connected);
         // Auto-resume any paused sender sessions whose target peers are back online.
         _tryAutoResumeSenderSessions(updatedPeers);
         notifyListeners();
@@ -426,6 +637,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
 
   void _syncWakelock() {
     final shouldHold = activeSessions.isNotEmpty;
+    _syncBackgroundService();
     if (shouldHold == _wakelockHeld) return;
     _wakelockHeld = shouldHold;
     try {
@@ -435,6 +647,44 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         WakelockPlus.disable();
       }
     } catch (_) {}
+  }
+
+  void _syncBackgroundService({bool force = false}) {
+    if (_disposed) return;
+    final active = activeSessions;
+    final count = active.length;
+    if (!force &&
+        _lastBgEnabled == backgroundModeEnabled &&
+        _lastBgActiveCount == count) {
+      return;
+    }
+    _lastBgEnabled = backgroundModeEnabled;
+    _lastBgActiveCount = count;
+
+    if ((backgroundModeEnabled || count > 0) &&
+        Platform.isAndroid &&
+        !_notifPermRequested) {
+      _notifPermRequested = true;
+      unawaited(_backgroundBridge.requestNotificationPermissionIfNeeded());
+    }
+
+    final summary = count > 0
+        ? 'Active: $count transfer${count == 1 ? '' : 's'}'
+        : 'Ready in background';
+    unawaited(_backgroundBridge.syncState(
+      backgroundModeEnabled: backgroundModeEnabled,
+      hasActiveTransfers: count > 0,
+      activeCount: count,
+      summary: summary,
+    ));
+  }
+
+  void setBackgroundMode(bool enabled) {
+    if (backgroundModeEnabled == enabled) return;
+    backgroundModeEnabled = enabled;
+    unawaited(_savePrefs());
+    _syncBackgroundService(force: true);
+    notifyListeners();
   }
 
   String _guessDeviceName() {
@@ -479,8 +729,13 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     peerConnectionStatus[peer.deviceId] = PeerConnectionState.connecting;
     notifyListeners();
     try {
-      final conn = await _engine!.connectToPeer(peer);
+      final conn = await _engine!.connectToPeer(peer, isPairing: true);
       activePeerConnections[peer.deviceId] = conn;
+      final fp = conn.peerFingerprint ?? peer.certFingerprint;
+      if (fp.isNotEmpty) {
+        trustedPeerFingerprints[peer.deviceId] = fp;
+        unawaited(_savePrefs());
+      }
       conn.sendJson({
         'type': MsgType.pairRequest,
         'deviceId': deviceId,
@@ -532,8 +787,62 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     await _engine?.disconnectPeer(deviceId);
     peerConnectionStatus[deviceId] = PeerConnectionState.idle;
     allowedReceivePeerIds.remove(deviceId);
+    selectedTargetIds.remove(deviceId);
     _discovery?.refreshPeer(deviceId);
     notifyListeners();
+  }
+
+  List<PeerInfo> get connectedPeers => peers
+      .where((p) =>
+          peerConnectionStatus[p.deviceId] == PeerConnectionState.connected)
+      .toList();
+
+  /// Effective recipients for a new send/drop: explicitly selected targets if
+  /// any are checked, otherwise all connected peers.
+  List<PeerInfo> get activeSendTargets {
+    final connected = connectedPeers;
+    if (selectedTargetIds.isEmpty) return connected;
+    final filtered =
+        connected.where((p) => selectedTargetIds.contains(p.deviceId)).toList();
+    return filtered.isNotEmpty ? filtered : connected;
+  }
+
+  bool isTargetSelected(String deviceId) =>
+      selectedTargetIds.contains(deviceId);
+
+  void toggleTargetSelection(String deviceId) {
+    if (peerConnectionStatus[deviceId] != PeerConnectionState.connected) return;
+    if (selectedTargetIds.contains(deviceId)) {
+      selectedTargetIds.remove(deviceId);
+    } else {
+      selectedTargetIds.add(deviceId);
+    }
+    notifyListeners();
+  }
+
+  void selectAllConnectedTargets() {
+    for (final p in connectedPeers) {
+      selectedTargetIds.add(p.deviceId);
+    }
+    notifyListeners();
+  }
+
+  void clearSelectedTargets() {
+    if (selectedTargetIds.isEmpty) return;
+    selectedTargetIds.clear();
+    notifyListeners();
+  }
+
+  /// Requests pairing with all nearby idle devices at once (Group / Classroom mode).
+  Future<void> connectAllIdlePeers() async {
+    final idle = peers
+        .where((p) =>
+            (peerConnectionStatus[p.deviceId] ?? PeerConnectionState.idle) ==
+            PeerConnectionState.idle)
+        .toList();
+    for (final p in idle) {
+      unawaited(requestPairing(p));
+    }
   }
 
   /// Attempts a TCP handshake / pairing request with [peer].
@@ -616,9 +925,35 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     return decision?.accepted ?? false;
   }
 
+  TransferSession? _findResumableOutgoingSession(
+      File file, List<PeerInfo> targets) {
+    final targetIds = targets.map((t) => t.deviceId).toSet();
+    final len = file.lengthSync();
+    final normPath = p.normalize(file.path);
+    for (final s in sessions.values) {
+      if (s.direction != TransferDirection.sending) continue;
+      if (s.status != TransferStatus.paused &&
+          s.status != TransferStatus.failed) {
+        continue;
+      }
+      if (s.manifest.fileSize != len) continue;
+      if (p.normalize(s.savePath) != normPath) continue;
+      if (s.targetPeerIds.length == targetIds.length &&
+          s.targetPeerIds.containsAll(targetIds)) {
+        return s;
+      }
+    }
+    return null;
+  }
+
   /// Sends [file] to one or more selected peers as a single swarm.
   Future<void> sendFile(File file, List<PeerInfo> targets) async {
     if (_engine == null || targets.isEmpty) return;
+    final resumable = _findResumableOutgoingSession(file, targets);
+    if (resumable != null) {
+      await resumeTransfer(resumable.manifest.transferId);
+      return;
+    }
     await _engine!.sendFile(file, targets);
   }
 
@@ -638,6 +973,12 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     if (entries.length == 1 &&
         !entries.first.relativePath.contains('/') &&
         !entries.first.relativePath.contains('\\')) {
+      final resumable =
+          _findResumableOutgoingSession(entries.first.file, targets);
+      if (resumable != null) {
+        await resumeTransfer(resumable.manifest.transferId);
+        return 1;
+      }
       await _engine!.sendFile(entries.first.file, targets);
       return 1;
     }
@@ -736,6 +1077,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
       _lastSessionStatuses[transferId] = TransferStatus.paused;
       sessionNotifier.value = sessions.values.toList();
       _syncWakelock();
+      _scheduleSavePendingSends();
       notifyListeners();
     }
     _engine?.pauseTransfer(transferId);
@@ -789,6 +1131,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     }
     sessionNotifier.value = sessions.values.toList();
     _syncWakelock();
+    _scheduleSavePendingSends();
     notifyListeners();
   }
 
@@ -800,6 +1143,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     sessions.remove(transferId);
     sessionNotifier.value = sessions.values.toList();
     _syncWakelock();
+    _scheduleSavePendingSends();
     notifyListeners();
   }
 
@@ -815,6 +1159,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     sessions.remove(transferId);
     sessionNotifier.value = sessions.values.toList();
     _syncWakelock();
+    _scheduleSavePendingSends();
     // On Android, force a discovery rebind after cancel so the peer list
     // is immediately refreshed in the UI (avoids the "no devices visible"
     // state that can linger after a cancelled transfer).
@@ -822,6 +1167,42 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
       _discovery?.rebind();
     }
     notifyListeners();
+  }
+
+  String? peerFingerprintFor(String peerId) {
+    final pinned = trustedPeerFingerprints[peerId];
+    if (pinned != null && pinned.isNotEmpty) return pinned;
+    final peer = peers.where((p) => p.deviceId == peerId).firstOrNull;
+    if (peer != null && peer.certFingerprint.isNotEmpty) {
+      return peer.certFingerprint;
+    }
+    return null;
+  }
+
+  String get localCertFingerprint => _engine?.certFingerprint ?? '';
+
+  Future<void> _restoreInterruptedTransfers(Directory saveDir) async {
+    if (_engine == null) return;
+    final incomplete = await ChunkStore.scanIncompleteInDir(saveDir);
+    for (final item in incomplete) {
+      final session = TransferSession(
+        manifest: item.manifest,
+        direction: TransferDirection.receiving,
+        savePath: item.savePath,
+        haveBitset: item.haveBitset,
+        status: TransferStatus.paused,
+        userPaused: true,
+      )..recalculateBytesTransferred();
+      _engine!.restorePausedSession(session);
+    }
+
+    final pendingFile = await _pendingSendsFile();
+    if (pendingFile != null) {
+      final sends = await loadPendingSendsFromFile(pendingFile);
+      for (final session in sends) {
+        _engine!.restorePausedSession(session, sourceFile: File(session.savePath));
+      }
+    }
   }
 
   void setReceiveMode(bool enabled) {
@@ -864,9 +1245,36 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
       .where((s) => s.status == TransferStatus.completed)
       .toList();
 
+  /// Stops discovery, active connections, and transfer engine immediately when
+  /// the OS closes the app (e.g. Android Recents swipe or window close).
+  void shutdownForClose() {
+    if (_disposed) return;
+    _savePendingSendsSyncIfNeeded();
+    _disposed = true;
+    for (final conn in List.of(activePeerConnections.values)) {
+      unawaited(conn.close());
+    }
+    activePeerConnections.clear();
+    if (_wakelockHeld) {
+      _wakelockHeld = false;
+      try {
+        WakelockPlus.disable();
+      } catch (_) {}
+    }
+    try {
+      _discovery?.sendGoodbye();
+    } catch (_) {}
+    try {
+      _discovery?.stop();
+    } catch (_) {}
+    try {
+      _engine?.dispose();
+    } catch (_) {}
+  }
+
   @override
   void dispose() {
-    _disposed = true;
+    shutdownForClose();
     WidgetsBinding.instance.removeObserver(this);
     _sessionSub?.cancel();
     _peerSub?.cancel();
@@ -878,20 +1286,14 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
       timer.cancel();
     }
     _failedStatusTimers.clear();
-    for (final conn in activePeerConnections.values) {
-      conn.close();
-    }
-    activePeerConnections.clear();
-    if (_wakelockHeld) {
-      _wakelockHeld = false;
-      try {
-        WakelockPlus.disable();
-      } catch (_) {}
-    }
     sessionNotifier.dispose();
     snippetNotifier.dispose();
-    _discovery?.stop();
-    _engine?.dispose();
+    unawaited(_backgroundBridge.syncState(
+      backgroundModeEnabled: false,
+      hasActiveTransfers: false,
+      activeCount: 0,
+      summary: '',
+    ));
     super.dispose();
   }
 }

@@ -11,16 +11,20 @@ class PeerTile extends StatelessWidget {
   final PeerConnectionState connectionState;
   final bool autoAccept;
   final bool dropHovered;
+  final bool selectionMode;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
   const PeerTile({
     super.key,
     required this.peer,
     required this.selected,
     required this.onTap,
+    this.onLongPress,
     this.connectionState = PeerConnectionState.idle,
     this.autoAccept = false,
     this.dropHovered = false,
+    this.selectionMode = false,
   });
 
   IconData get _icon {
@@ -41,7 +45,7 @@ class PeerTile extends StatelessWidget {
     final isFailed = connectionState == PeerConnectionState.failed;
     final isHighlighted = selected || isConnected || dropHovered;
 
-    final Color borderColor = dropHovered
+    final Color borderColor = dropHovered || (isConnected && selected)
         ? AppTheme.accentLight
         : (isConnected
             ? AppTheme.success.withValues(alpha: 0.5)
@@ -71,6 +75,7 @@ class PeerTile extends StatelessWidget {
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
         onTap: onTap,
+        onLongPress: onLongPress,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -78,7 +83,7 @@ class PeerTile extends StatelessWidget {
             borderRadius: BorderRadius.circular(12),
             border: Border.all(
               color: borderColor,
-              width: dropHovered ? 1.5 : 1.0,
+              width: (dropHovered || (isConnected && selected)) ? 1.5 : 1.0,
             ),
           ),
           child: Row(
@@ -187,6 +192,42 @@ class PeerTile extends StatelessWidget {
                     ],
                   ),
                 )
+              else if (isConnected && selectionMode)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: (selected
+                                ? AppTheme.accent
+                                : AppTheme.success)
+                            .withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        selected ? 'Selected' : 'Ready',
+                        style: TextStyle(
+                          color: selected
+                              ? AppTheme.accentLight
+                              : AppTheme.success,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Icon(
+                      selected
+                          ? Icons.check_circle_rounded
+                          : Icons.radio_button_unchecked_rounded,
+                      color:
+                          selected ? AppTheme.accentLight : AppTheme.textMuted,
+                      size: 20,
+                    ),
+                  ],
+                )
               else if (isConnected)
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -197,7 +238,8 @@ class PeerTile extends StatelessWidget {
                   child: const Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.check_rounded, color: AppTheme.success, size: 14),
+                      Icon(Icons.lock_outline_rounded,
+                          color: AppTheme.success, size: 12),
                       SizedBox(width: 4),
                       Text(
                         'Ready',

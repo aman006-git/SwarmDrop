@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'protocol.dart';
+import 'tls_identity.dart';
 
 class _PendingWrite {
   final List<int> bytes;
@@ -18,6 +19,7 @@ class _PendingWrite {
 class PeerConnection {
   final Socket socket;
   final String remoteId;
+  final String? peerFingerprint;
   final FrameReader _reader = FrameReader();
   StreamSubscription? _sub;
   DateTime lastReceivedAt = DateTime.now();
@@ -27,8 +29,13 @@ class PeerConnection {
   bool _draining = false;
 
   bool get isClosed => _closed;
+  bool get isEncrypted => socket is SecureSocket;
 
-  PeerConnection({required this.socket, required this.remoteId}) {
+  PeerConnection({
+    required this.socket,
+    required this.remoteId,
+    String? peerFingerprint,
+  }) : peerFingerprint = peerFingerprint ?? _extractPeerFingerprint(socket) {
     // Increase receive/send buffer for large file transfers
     try {
       socket.setOption(SocketOption.tcpNoDelay, true);
@@ -195,43 +202,113 @@ class PeerConnection {
     } catch (_) {}
   }
 
-  static Future<PeerConnection> connect(String host, int port,
-      {String remoteId = ''}) async {
-    final socket = await Socket.connect(host, port,
-        timeout: const Duration(seconds: 10));
+  static String? _extractPeerFingerprint(Socket socket) {
+    if (socket is SecureSocket) {
+      final cert = socket.peerCertificate;
+      if (cert != null) {
+        return TlsIdentity.certificateFingerprint(cert);
+      }
+    }
+    return null;
+  }
+
+  static Future<PeerConnection> connect(
+    String host,
+    int port, {
+    String remoteId = '',
+    TlsIdentity? clientIdentity,
+    String? expectedFingerprint,
+    bool Function(String remoteId, String actualFingerprint)?
+        onVerifyFingerprint,
+  }) async {
+    final ctx = SecurityContext(withTrustedRoots: false);
+    String? verifiedFp;
+    final socket = await SecureSocket.connect(
+      host,
+      port,
+      context: ctx,
+      timeout: const Duration(seconds: 10),
+      onBadCertificate: (cert) {
+        final actual = TlsIdentity.certificateFingerprint(cert);
+        verifiedFp = actual;
+        if (expectedFingerprint != null && expectedFingerprint.isNotEmpty) {
+          return actual == expectedFingerprint;
+        }
+        if (onVerifyFingerprint != null && remoteId.isNotEmpty) {
+          return onVerifyFingerprint(remoteId, actual);
+        }
+        return true;
+      },
+    );
     try {
       socket.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
-    return PeerConnection(socket: socket, remoteId: remoteId);
+    final cert = socket.peerCertificate;
+    if (cert != null) {
+      verifiedFp = TlsIdentity.certificateFingerprint(cert);
+    }
+    return PeerConnection(
+      socket: socket,
+      remoteId: remoteId,
+      peerFingerprint: verifiedFp,
+    );
   }
 }
 
-/// Listens for inbound peer connections (both "someone is sending me a
+/// Listens for inbound TLS peer connections (both "someone is sending me a
 /// file" and "a swarm peer wants a chunk I have").
 class PeerConnectionServer {
-  ServerSocket? _server;
-  StreamSubscription<Socket>? _serverSub;
+  SecureServerSocket? _server;
+  StreamSubscription<SecureSocket>? _serverSub;
   final _incoming = StreamController<PeerConnection>.broadcast();
+  TlsIdentity? _identity;
 
   Stream<PeerConnection> get incomingConnections => _incoming.stream;
   int get port => _server?.port ?? 0;
+  String get certFingerprint => _identity?.fingerprint ?? '';
 
-  Future<int> start({int preferredPort = 51821}) async {
+  Future<int> start({
+    int preferredPort = 51821,
+    TlsIdentity? tlsIdentity,
+  }) async {
+    final identity = tlsIdentity ?? await TlsIdentity.generate();
+    _identity = identity;
+    final ctx = identity.buildServerContext();
     try {
-      _server = await ServerSocket.bind(InternetAddress.anyIPv4, preferredPort);
+      _server = await SecureServerSocket.bind(
+        InternetAddress.anyIPv4,
+        preferredPort,
+        ctx,
+      );
     } catch (_) {
-      _server = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+      _server = await SecureServerSocket.bind(
+        InternetAddress.anyIPv4,
+        0,
+        ctx,
+      );
     }
-    _serverSub = _server!.listen((socket) {
-      try {
-        socket.setOption(SocketOption.tcpNoDelay, true);
-      } catch (_) {}
-      if (!_incoming.isClosed) {
-        _incoming.add(PeerConnection(socket: socket, remoteId: ''));
-      } else {
-        socket.destroy();
-      }
-    });
+    _serverSub = runZonedGuarded(
+      () => _server!.listen(
+        (socket) {
+          try {
+            socket.setOption(SocketOption.tcpNoDelay, true);
+          } catch (_) {}
+          if (!_incoming.isClosed) {
+            _incoming.add(PeerConnection(socket: socket, remoteId: ''));
+          } else {
+            socket.destroy();
+          }
+        },
+        onError: (_) {
+          // Ignore rejected client TLS handshakes (e.g. mismatched pinning or scanners).
+        },
+        cancelOnError: false,
+      ),
+      (error, stack) {
+        // Guard against async SocketException / HandshakeException emitted inside
+        // dart:io SecureServerSocket's internal handshake zone when a peer drops.
+      },
+    );
     return _server!.port;
   }
 

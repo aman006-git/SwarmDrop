@@ -35,6 +35,7 @@ class TransferSession {
   bool userPaused;
   int bytesTransferred;
   double bytesPerSecond = 0;
+  int swarmPeerCount = 0;
   TurnSharingState turnState = TurnSharingState.none;
   DateTime lastUpdate;
   DateTime? _speedSampleAt;

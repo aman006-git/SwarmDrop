@@ -187,15 +187,52 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                         ),
                       ),
                     ],
-                    Text(
-                      m.fileName,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 14,
-                        color: AppTheme.cardTextPrimary,
-                        letterSpacing: -0.2,
-                      ),
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            m.fileName,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 14,
+                              color: AppTheme.cardTextPrimary,
+                              letterSpacing: -0.2,
+                            ),
+                          ),
+                        ),
+                        if ((isSending && session.targetPeerIds.length >= 2) ||
+                            session.swarmPeerCount >= 2) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1.5),
+                            decoration: BoxDecoration(
+                              color: AppTheme.accent.withValues(alpha: 0.15),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.hub_rounded,
+                                  size: 10,
+                                  color: AppTheme.accentLight,
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  'Swarm · ${isSending && session.targetPeerIds.length > session.swarmPeerCount ? session.targetPeerIds.length : session.swarmPeerCount}',
+                                  style: const TextStyle(
+                                    color: AppTheme.accentLight,
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                     const SizedBox(height: 2),
                     Text(

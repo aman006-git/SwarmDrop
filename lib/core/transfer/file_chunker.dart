@@ -53,16 +53,33 @@ class FileChunker {
   }) async {
     final file = File(filePath);
     final chunks = <ChunkInfo>[];
-    final computeHashes = fileSize < 50 * 1024 * 1024; // compute SHA256 upfront only for files < 50MB
+    final computeHashes = fileSize < 50 * 1024 * 1024; // compute per-chunk SHA256 upfront only for files < 50MB
+    String fileSha256 = '';
 
-    final raf = computeHashes ? await file.open() : null;
+    final raf = await file.open();
     try {
+      if (!computeHashes && fileSize > 0) {
+        // Fast O(1) identity fingerprint (< 2 ms even for multi-GB files)
+        // from first 64 KB + last 64 KB + size for safe cross-restart resume.
+        const sampleBytes = 64 * 1024;
+        final headLen = fileSize < sampleBytes ? fileSize : sampleBytes;
+        await raf.setPosition(0);
+        final head = await raf.read(headLen);
+        final tailOffset =
+            fileSize > sampleBytes ? fileSize - sampleBytes : 0;
+        final tailLen = fileSize - tailOffset;
+        await raf.setPosition(tailOffset);
+        final tail = await raf.read(tailLen);
+        fileSha256 =
+            'quick:${sha256.convert([...head, ...tail, ...fileSize.toString().codeUnits])}';
+      }
+
       int offset = 0;
       int index = 0;
       while (offset < fileSize) {
         final thisLen = (offset + chunkSize > fileSize) ? fileSize - offset : chunkSize;
         String hash = '';
-        if (raf != null) {
+        if (computeHashes) {
           final bytes = await raf.read(thisLen);
           hash = sha256.convert(bytes).toString();
         }
@@ -76,7 +93,7 @@ class FileChunker {
         index++;
       }
     } finally {
-      await raf?.close();
+      await raf.close();
     }
 
     final baseName = p.basename(file.path);
@@ -85,7 +102,7 @@ class FileChunker {
       fileName: baseName.isNotEmpty ? baseName : file.uri.pathSegments.last,
       fileSize: fileSize,
       chunkSize: chunkSize,
-      fileSha256: '',
+      fileSha256: fileSha256,
       chunks: chunks,
       senderId: senderId,
     );
