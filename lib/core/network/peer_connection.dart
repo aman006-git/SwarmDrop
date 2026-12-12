@@ -202,6 +202,18 @@ class PeerConnection {
     } catch (_) {}
   }
 
+  /// Abruptly terminates the underlying socket without waiting for an active
+  /// flush or TLS close_notify handshake (used on engine shutdown/dispose).
+  void destroy() {
+    _closed = true;
+    _failPendingWrites();
+    unawaited(_sub?.cancel());
+    _reader.close();
+    try {
+      socket.destroy();
+    } catch (_) {}
+  }
+
   static String? _extractPeerFingerprint(Socket socket) {
     if (socket is SecureSocket) {
       final cert = socket.peerCertificate;

@@ -90,7 +90,7 @@ jobs:
       - name: Analyze & run tests
         run: |
           dart analyze lib test
-          flutter test -j 1
+          flutter test -j 1 --reporter=expanded
 
       - name: Build Android release APK
         run: flutter build apk --release

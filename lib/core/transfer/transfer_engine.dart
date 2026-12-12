@@ -2508,9 +2508,7 @@ class TransferEngine {
     _pendingChunkSends.clear();
 
     for (final conn in connsToClose) {
-      try {
-        await conn.close();
-      } catch (_) {}
+      conn.destroy();
     }
     for (final s in swarmsToDispose) {
       s.dispose();
