@@ -2478,8 +2478,22 @@ class TransferEngine {
   Future<void> dispose() async {
     _pumpTimer?.cancel();
     _pumpTimer = null;
-    await _serverSub?.cancel();
-    _serverSub = null;
+
+    // Synchronously snapshot & clear active sessions/connections first so an
+    // abrupt dispose stops serving new/queued chunks immediately.
+    final storesToSuspend = List<ChunkStore>.of(_stores.values);
+    _stores.clear();
+    final rafsToClose = List<RandomAccessFile>.of(_sourceRafs.values);
+    _sourceRafs.clear();
+    final connsToClose = List<PeerConnection>.of(_connRemoteId.keys);
+    _connRemoteId.clear();
+    _connRemoteName.clear();
+    final swarmsToDispose = List<SwarmCoordinator>.of(_swarms.values);
+    _swarms.clear();
+
+    _sessions.clear();
+    _sourceFiles.clear();
+    _sourceReadQueues.clear();
     _transferSendQueues.clear();
     _senderSentChunks.clear();
     _pendingOffers.clear();
@@ -2492,30 +2506,27 @@ class TransferEngine {
     _writingChunks.clear();
     _inFlightSources.clear();
     _pendingChunkSends.clear();
-    for (final store in _stores.values) {
-      try {
-        await store.suspend();
-      } catch (_) {}
-    }
-    _stores.clear();
-    for (final raf in _sourceRafs.values) {
-      try {
-        await raf.close();
-      } catch (_) {}
-    }
-    _sourceRafs.clear();
-    for (final conn in List.of(_connRemoteId.keys)) {
+
+    for (final conn in connsToClose) {
       try {
         await conn.close();
       } catch (_) {}
     }
-    _connRemoteId.clear();
-    _connRemoteName.clear();
-    for (final s in _swarms.values) {
+    for (final s in swarmsToDispose) {
       s.dispose();
     }
-    _swarms.clear();
-    _sessions.clear();
+    await _serverSub?.cancel();
+    _serverSub = null;
+    for (final store in storesToSuspend) {
+      try {
+        await store.suspend();
+      } catch (_) {}
+    }
+    for (final raf in rafsToClose) {
+      try {
+        await raf.close();
+      } catch (_) {}
+    }
     await server.stop();
     if (!_updates.isClosed) {
       await _updates.close();

@@ -320,7 +320,7 @@ void main() {
     final dirA = Directory(p.join(tempDir.path, 'nodeA'))..createSync();
     final dirB = Directory(p.join(tempDir.path, 'nodeB'))..createSync();
 
-    final payload = Uint8List(8 * 1024 * 1024);
+    final payload = Uint8List(16 * 1024 * 1024);
     for (int i = 0; i < payload.length; i++) {
       payload[i] = (i * 13 + 7) % 251;
     }
@@ -360,20 +360,25 @@ void main() {
 
     final bGotChunk1 = Completer<void>();
     final bCancelled = Completer<void>();
+    late final TransferSession firstSession;
+    bool cancelTriggered = false;
     engineB1.sessionUpdates.listen((s) {
       if (s.bytesTransferred > 0 && !bGotChunk1.isCompleted) {
         bGotChunk1.complete();
+        if (!cancelTriggered) {
+          cancelTriggered = true;
+          engineA1.cancelTransfer(s.manifest.transferId);
+        }
       }
       if (s.status == TransferStatus.cancelled && !bCancelled.isCompleted) {
         bCancelled.complete();
       }
     });
 
-    final firstSession = await engineA1.sendFile(srcFile, [peerB1]);
-    await bGotChunk1.future.timeout(const Duration(seconds: 5));
-
-    engineA1.cancelTransfer(firstSession.manifest.transferId);
-    await bCancelled.future.timeout(const Duration(seconds: 5));
+    firstSession = await engineA1.sendFile(srcFile, [peerB1]);
+    expect(firstSession.manifest.transferId, isNotEmpty);
+    await bGotChunk1.future.timeout(const Duration(seconds: 10));
+    await bCancelled.future.timeout(const Duration(seconds: 10));
     await ChunkStore.waitForPendingOps(dirB);
 
     final tmpFile = File(p.join(dirB.path, 'clip.bin.tmp'));
@@ -414,9 +419,16 @@ void main() {
 
     final bGotChunk2 = Completer<void>();
     final bInterrupted = Completer<void>();
+    String? secondId;
+    bool dropTriggered = false;
     engineB2.sessionUpdates.listen((s) {
+      secondId ??= s.manifest.transferId;
       if (s.bytesTransferred > 0 && !bGotChunk2.isCompleted) {
         bGotChunk2.complete();
+        if (!dropTriggered) {
+          dropTriggered = true;
+          unawaited(engineA2.dispose());
+        }
       }
       if (s.status == TransferStatus.paused && !bInterrupted.isCompleted) {
         bInterrupted.complete();
@@ -424,11 +436,8 @@ void main() {
     });
 
     await engineA2.sendFile(srcFile, [peerB2]);
-    await bGotChunk2.future.timeout(const Duration(seconds: 5));
-
-    // Drop sender abruptly without cancelling
-    await engineA2.dispose();
-    await bInterrupted.future.timeout(const Duration(seconds: 5));
+    await bGotChunk2.future.timeout(const Duration(seconds: 10));
+    await bInterrupted.future.timeout(const Duration(seconds: 10));
     await ChunkStore.waitForPendingOps(dirB);
 
     expect(tmpFile.existsSync(), isTrue);
@@ -448,7 +457,11 @@ void main() {
     final bCompleted = Completer<void>();
     String? thirdId;
     final sub = engineB2.sessionUpdates.listen((s) {
-      if (s.manifest.transferId == thirdId) {
+      final isThird = thirdId != null
+          ? s.manifest.transferId == thirdId
+          : (s.manifest.transferId != secondId &&
+              s.status != TransferStatus.cancelled);
+      if (isThird) {
         initialResumedBytes ??= s.bytesTransferred;
         if (s.status == TransferStatus.completed && !bCompleted.isCompleted) {
           bCompleted.complete();
@@ -458,7 +471,7 @@ void main() {
 
     final thirdSession = await engineA3.sendFile(srcFile, [peerB2]);
     thirdId = thirdSession.manifest.transferId;
-    await bCompleted.future.timeout(const Duration(seconds: 10));
+    await bCompleted.future.timeout(const Duration(seconds: 20));
 
     expect(initialResumedBytes, isNotNull);
     expect(initialResumedBytes!, greaterThan(0));
