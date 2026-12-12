@@ -1,88 +1,71 @@
-# SwarmDrop
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/banner-light.png">
+    <img alt="SwarmDrop — Share files over Wi-Fi, peer to peer" src="docs/images/banner-dark.png" width="100%">
+  </picture>
+</p>
 
-Flutter (Windows + Android) LAN file-transfer app: P2P chunk swarming,
-byte-exact resumability, zero-server peer discovery. This is a **working
-scaffold** — every network/transfer layer is real code, the UI is a
-functional placeholder to exercise it, meant to be swapped for the Figma
-design later without touching `core/` or `services/`.
+<p align="center">
+  Cross-platform (<strong>Windows + Android</strong>) LAN file-transfer app featuring TLS-encrypted P2P chunk swarming, Group Drop broadcasting, a Live Swarm Visualizer, and byte-exact resumability.
+</p>
 
-## How it works, end to end
+---
 
-1. **Discovery** (`core/network/discovery_service.dart`) — every device
-   broadcasts a small UDP packet on port `51820` every 2s announcing its
-   id/name/platform/TCP port. No pairing code, no router config.
+## Features
 
-2. **Chunking** (`core/transfer/file_chunker.dart`) — the sender slices the
-   file into 512 KB pieces and SHA-256-hashes each one plus the whole file.
-   That per-chunk hash is the foundation everything else relies on.
+- **Zero-Config LAN Discovery** (`lib/core/network/discovery_service.dart`): Peers find each other automatically over UDP broadcast on port `51820`—no accounts, cables, or manual IP setup.
+- **Encrypted TLS + Certificate Pinning** (`lib/core/network/tls_identity.dart`, `lib/core/network/peer_connection.dart`): Every peer generates a persistent ECDSA P-256 certificate and verifies pinned SHA-256 fingerprints during handshake.
+- **One-to-Many Group Drop & P2P Swarming** (`lib/core/transfer/swarm_coordinator.dart`): When sending to 2+ paired devices, receivers exchange `PEER_LIST` + `HAVE` gossip and pull/relay verified chunks directly between each other, offloading the sender's Wi-Fi uplink.
+- **Live Swarm Visualizer** (`lib/ui/widgets/swarm_visualizer_sheet.dart`): Tap any transfer card to inspect the real-time peer mesh topology, color-coded `haveBitset` chunk map, and P2P offload statistics.
+- **Cross-Restart Resumable Transfers** (`lib/core/storage/chunk_store.dart`): Pre-allocates `.tmp` targets and persists `.swarmdrop` bitsets + outgoing `pending_sends.json` so interrupted multi-GB transfers resume cleanly even after restarting either device.
+- **Drag & Drop, Folders & Text Snippets**: Windows drag-and-drop onto the window or directly onto a peer tile, recursive folder sends preserving subfolders, and instant text/URL clipboard snippet sharing.
+- **Background & Tray Support** (`lib/services/background_service.dart`, `SwarmDropForegroundService.kt`): Keeps active transfers alive with an Android foreground `dataSync` service and a Windows system tray status icon.
+- **In-App Updates & CI Releases** (`lib/services/update_service.dart`, `.github/workflows/release.yml`): Checks GitHub Releases (`V1.0+`) for newer Android `.apk` and Windows `.zip` builds.
 
-3. **Wire protocol** (`core/network/protocol.dart`) — one TCP connection
-   per peer pair, length-prefixed frames carrying either JSON control
-   messages or raw chunk bytes. See the file header for the exact framing.
+## How It Works
 
-4. **Swarming** (`core/transfer/swarm_coordinator.dart`) — the "standout
-   feature." When device A sends to devices B and C simultaneously, B and C
-   don't just pull from A independently (which caps total throughput at
-   A's single upload link). Every node gossips a `HAVE` message the instant
-   it finishes a chunk, and the coordinator does peer-exchange so B and C
-   connect *directly to each other* and trade chunks too. A receiver even
-   serves chunks it already has to other receivers — that's the "receiving
-   devices act as nodes" part.
+1. **Discovery**: Devices announce their ID, name, platform, TCP port, and TLS fingerprint on UDP `51820` and pair over TLS.
+2. **Adaptive Chunking** (`lib/core/transfer/file_chunker.dart`): Files are split into adaptive chunks (`512 KB`, `1 MB`, or `2 MB`), with upfront per-chunk SHA-256 verification for files under `50 MB` and fast head/tail fingerprinting for larger files.
+3. **Wire Protocol** (`lib/core/network/protocol.dart`): Multiplexes JSON control messages and binary chunk payloads over a single length-prefixed TLS stream per peer pair, with Time-Division Duplex (TDD) turn coordination for smooth bidirectional transfers.
+4. **Swarming & Resume**: Each verified chunk is written straight to its byte offset inside `<file>.tmp` alongside a `.swarmdrop` bitset sidecar and announced via `HAVE` gossip so other receivers can pull chunks from peers immediately.
 
-5. **Resumability** (`core/storage/chunk_store.dart`) — the destination
-   file is pre-allocated to full size on first write, so chunks land at
-   their correct byte offset regardless of arrival order. A `.swarmdrop`
-   sidecar file persists the have/missing bitset after every chunk. Kill
-   the app at 99% and relaunch: `ChunkStore.open` reloads the bitset and
-   the pull loop (`TransferEngine._pump`) only requests what's still
-   missing — nothing is re-verified or re-sent.
+## Project Layout
 
-## Project layout
-
-```
+```text
 lib/
   core/
-    models/          FileManifest, ChunkInfo, PeerInfo, TransferSession
-    network/          UDP discovery, TCP framing protocol, connection wrapper
-    transfer/         Chunker, swarm coordinator, the main TransferEngine
-    storage/          ChunkStore (resumable disk writes)
+    models/          FileManifest, ChunkInfo, PeerInfo, TextSnippetItem, TransferSession
+    network/         UDP discovery, TLS identity, length-prefixed frame protocol, PeerConnection
+    storage/         ChunkStore (pre-allocated .tmp writes + .swarmdrop resume sidecars)
+    transfer/        FileChunker, SwarmCoordinator, TransferEngine
   services/
-    transfer_service.dart   ChangeNotifier facade the UI consumes
+    background_service.dart   Windows tray & Android foreground service bridge
+    transfer_service.dart     App state, pairing, auto-resume, Group Drop targets
+    update_service.dart       GitHub Releases update checker & installer
   ui/
-    theme/            Dark, high-contrast test theme
-    screens/          HomeScreen (peer list + send + live progress)
-    widgets/          PeerTile, TransferProgressCard
+    screens/         HomeScreen (peer discovery, drag-and-drop, settings, transfers)
+    theme/           AppTheme (dark obsidian/slate palette)
+    widgets/         PeerTile, TransferProgressCard, SwarmVisualizerSheet, CobaltWavesBackground
   main.dart
 ```
 
-## Running it
+## Running Locally
 
 ```bash
 flutter pub get
+dart analyze lib test
+flutter test -j 1
 flutter run -d windows     # or -d <android-device-id>
 ```
 
-Run it on two devices on the **same Wi-Fi network** (or Windows machines on
-the same subnet) — they should find each other within ~2 seconds and appear
-in "Nearby devices". Select a peer, tap "Send file", pick anything, and
-watch the progress card. Try killing the app on the receiver mid-transfer
-and relaunching to see resumability kick in.
+Launch SwarmDrop on two or more devices on the **same Wi-Fi / LAN subnet** (allow Private network access if Windows Firewall prompts on first run), pair devices with one tap, and drop files, folders, or text snippets.
 
-## Known gaps to close before this is production-ready
+## Building Releases
 
-- **No transport encryption yet.** Add TLS (`SecureSocket`) or at minimum
-  a shared-secret handshake before shipping — right now anyone on the LAN
-  can connect and request chunks.
-- **Auto-accept everything.** `TransferService.onIncomingOffer` currently
-  accepts every offer automatically for test purposes; wire it to a real
-  accept/reject dialog.
-- **No chunk-request timeout/retry.** If a swarm peer goes silent mid
-  in-flight request, that chunk currently just stalls until another `HAVE`
-  arrives. Add a timeout that re-issues the request to a different source.
-- **Windows Firewall / Android background restrictions.** First run on
-  Windows will prompt for a firewall exception for the TCP listen port —
-  expected. On Android, consider a foreground service so transfers survive
-  the app being backgrounded.
-- **UI is intentionally minimal** — no drag-and-drop, no transfer history
-  persistence, no per-chunk debug view. All of that plugs into
-  `TransferService`/`TransferEngine` without core changes.
+Automated release builds run via [release.yml](.github/workflows/release.yml) whenever a version tag (`V*` / `v*`) is pushed, or locally via:
+
+```bash
+flutter build windows --release
+flutter build apk --release
+```
