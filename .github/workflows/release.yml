@@ -118,6 +118,26 @@ jobs:
           dart analyze lib test
           flutter test -j 1 --reporter=expanded
 
+      - name: Ensure Android NDK 28.2.13676358
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKM="$(command -v sdkmanager || true)"
+          if [ -z "$SDKM" ] && [ -d "$SDK_ROOT/cmdline-tools" ]; then
+            SDKM="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | head -n 1)"
+          fi
+          if [ -n "$SDKM" ] && [ ! -d "$SDK_ROOT/ndk/28.2.13676358" ]; then
+            for attempt in 1 2 3; do
+              echo "Installing NDK 28.2.13676358 (attempt $attempt)..."
+              rm -rf "$SDK_ROOT/ndk/28.2.13676358" "$SDK_ROOT/.temp"
+              yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+              if yes | "$SDKM" "ndk;28.2.13676358"; then
+                break
+              fi
+              sleep 5
+            done
+          fi
+
       - name: Build Android release APK
         run: flutter build apk --release
 
