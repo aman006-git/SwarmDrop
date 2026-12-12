@@ -68,6 +68,7 @@ jobs:
           $verLine = (Get-Content pubspec.yaml | Where-Object { $_ -match '^version:\s*([^\s]+)' } | Select-Object -First 1)
           $appVer = if ($verLine -match '^version:\s*([^\+\s]+)') { $Matches[1] } else { '1.0.0' }
           & $iscc "/DMyAppVersion=$appVer" "windows\installer\swarmdrop.iss"
+          Copy-Item -Path "build\windows\x64\installer\SwarmDrop-Setup.exe" -Destination "SwarmDrop-Setup.exe" -Force
 
       - name: Package SwarmDrop-Windows.zip
         shell: pwsh
@@ -86,7 +87,7 @@ jobs:
           name: windows-release
           path: |
             SwarmDrop-Windows.zip
-            build/windows/x64/installer/SwarmDrop-Setup.exe
+            SwarmDrop-Setup.exe
           if-no-files-found: error
 
   build-android:
@@ -157,6 +158,7 @@ jobs:
           tag_name: ${{ steps.release_meta.outputs.tag }}
           name: SwarmDrop ${{ steps.release_meta.outputs.tag }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             artifacts/windows-release/SwarmDrop-Setup.exe
             artifacts/windows-release/SwarmDrop-Windows.zip
