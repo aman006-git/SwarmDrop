@@ -1881,7 +1881,7 @@ class TransferEngine {
         _refreshAllTurnStates();
       }
     } else {
-      _emit(session);
+      _emit(session, force: session.completedChunkCount == 1);
       _pump(payload.transferId);
     }
   }

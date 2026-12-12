@@ -223,7 +223,7 @@ void main() {
     final dirA = Directory(p.join(tempDir.path, 'nodeA'))..createSync();
     final dirB = Directory(p.join(tempDir.path, 'nodeB'))..createSync();
 
-    final payload = Uint8List(3 * 1024 * 1024);
+    final payload = Uint8List(8 * 1024 * 1024);
     for (int i = 0; i < payload.length; i++) {
       payload[i] = (i * 11 + 5) % 251;
     }
@@ -320,7 +320,7 @@ void main() {
     final dirA = Directory(p.join(tempDir.path, 'nodeA'))..createSync();
     final dirB = Directory(p.join(tempDir.path, 'nodeB'))..createSync();
 
-    final payload = Uint8List(3 * 1024 * 1024);
+    final payload = Uint8List(8 * 1024 * 1024);
     for (int i = 0; i < payload.length; i++) {
       payload[i] = (i * 13 + 7) % 251;
     }
