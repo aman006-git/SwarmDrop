@@ -13,6 +13,7 @@ import '../../core/models/text_snippet.dart';
 import '../../core/models/transfer_session.dart';
 import '../../core/network/tls_identity.dart';
 import '../../services/transfer_service.dart';
+import '../../services/update_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/cobalt_waves_background.dart';
 import '../widgets/peer_tile.dart';
@@ -56,6 +57,12 @@ class _HomeScreenState extends State<HomeScreen> {
       svc.onIncomingPairRequestPrompt = _showIncomingPairRequestDialog;
       svc.onPairRequestCancelledPrompt = _handlePairRequestCancelled;
       svc.onSecurityWarning = _showSecurityWarningDialog;
+      final upd = Provider.of<UpdateService?>(context, listen: false);
+      if (upd != null && !Platform.environment.containsKey('FLUTTER_TEST')) {
+        Future.delayed(const Duration(seconds: 3), () {
+          if (mounted) upd.checkForUpdates(silent: true);
+        });
+      }
     });
   }
 
@@ -1062,6 +1069,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       100,
                     ),
                     children: [
+                      const _UpdateBannerSlot(),
                       // Nearby devices section
                       _SectionHeader(
                         title: 'NEARBY DEVICES',
@@ -1555,8 +1563,10 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _showBackgroundSettingsSheet(TransferService svc) {
+    final upd = Provider.of<UpdateService?>(context, listen: false);
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: AppTheme.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
@@ -1567,7 +1577,7 @@ class _HomeScreenState extends State<HomeScreen> {
           return SafeArea(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 480),
-              child: Padding(
+              child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -1657,6 +1667,88 @@ class _HomeScreenState extends State<HomeScreen> {
                             fontFeatures: [FontFeature.tabularFigures()],
                           ),
                         ),
+                      ),
+                    ],
+                    if (upd != null) ...[
+                      const Divider(),
+                      AnimatedBuilder(
+                        animation: upd,
+                        builder: (context, _) {
+                          final subtitle = switch (upd.status) {
+                            UpdateStatus.checking => 'Checking GitHub Releases…',
+                            UpdateStatus.available =>
+                              '${upd.latestRelease?.tagName ?? 'New version'} available',
+                            UpdateStatus.downloading =>
+                              'Downloading update ${(upd.downloadProgress * 100).round()}%…',
+                            UpdateStatus.readyToInstall =>
+                              upd.statusDetail ?? 'Update ready to install',
+                            UpdateStatus.upToDate =>
+                              upd.statusDetail ?? 'Up to date (v${upd.currentVersion})',
+                            UpdateStatus.error =>
+                              upd.errorMessage ?? 'Update check failed',
+                            UpdateStatus.idle =>
+                              'Installed: v${upd.currentVersion} · Tap to check GitHub',
+                          };
+                          return ListTile(
+                            leading: Icon(
+                              upd.hasUpdate
+                                  ? Icons.system_update_rounded
+                                  : Icons.update_rounded,
+                              color: upd.hasUpdate
+                                  ? AppTheme.accentLight
+                                  : AppTheme.textSecondary,
+                            ),
+                            title: const Text('App Updates'),
+                            subtitle: Text(
+                              subtitle,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: upd.status == UpdateStatus.error
+                                    ? AppTheme.danger
+                                    : (upd.hasUpdate
+                                        ? AppTheme.accentLight
+                                        : AppTheme.textSecondary),
+                              ),
+                            ),
+                            trailing: upd.status == UpdateStatus.checking
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2),
+                                  )
+                                : (upd.status == UpdateStatus.downloading
+                                    ? Text(
+                                        '${(upd.downloadProgress * 100).round()}%',
+                                        style: const TextStyle(
+                                          color: AppTheme.accentLight,
+                                          fontWeight: FontWeight.w600,
+                                          fontSize: 12,
+                                        ),
+                                      )
+                                    : TextButton(
+                                        onPressed: upd.hasUpdate
+                                            ? () => upd.downloadAndInstallUpdate()
+                                            : () => upd.checkForUpdates(
+                                                silent: false),
+                                        child: Text(
+                                          upd.hasUpdate ? 'Update' : 'Check',
+                                        ),
+                                      )),
+                            onTap: upd.status == UpdateStatus.checking ||
+                                    upd.status == UpdateStatus.downloading
+                                ? null
+                                : () {
+                                    if (upd.hasUpdate) {
+                                      upd.downloadAndInstallUpdate();
+                                    } else {
+                                      upd.checkForUpdates(silent: false);
+                                    }
+                                  },
+                          );
+                        },
                       ),
                     ],
                   ],
@@ -2404,6 +2496,147 @@ class _DesktopDropHintBanner extends StatelessWidget {
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _UpdateBannerSlot extends StatelessWidget {
+  const _UpdateBannerSlot();
+
+  @override
+  Widget build(BuildContext context) {
+    final upd = Provider.of<UpdateService?>(context);
+    if (upd == null || !upd.showHomeBanner) {
+      return const SizedBox.shrink();
+    }
+
+    final release = upd.latestRelease;
+    final tag = release?.tagName ?? '';
+    final isDownloading = upd.status == UpdateStatus.downloading;
+    final isError = upd.status == UpdateStatus.error;
+    final isReady = upd.status == UpdateStatus.readyToInstall;
+    final accent = isError ? AppTheme.danger : AppTheme.accentLight;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: accent.withValues(alpha: 0.4),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Icon(
+                  isError
+                      ? Icons.error_outline_rounded
+                      : Icons.system_update_rounded,
+                  color: accent,
+                  size: 18,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      isDownloading
+                          ? 'Downloading SwarmDrop $tag…'
+                          : (isReady
+                              ? 'Update $tag ready'
+                              : (isError
+                                  ? 'Update failed'
+                                  : 'SwarmDrop $tag available')),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: AppTheme.textPrimary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      isError
+                          ? (upd.errorMessage ?? 'Could not install update')
+                          : (isDownloading
+                              ? '${(upd.downloadProgress * 100).round()}% complete'
+                              : (upd.statusDetail ??
+                                  'Tap Update to download & install')),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: isError
+                            ? AppTheme.danger
+                            : AppTheme.textSecondary,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (!isDownloading) ...[
+                TextButton(
+                  style: TextButton.styleFrom(
+                    backgroundColor: accent.withValues(alpha: 0.15),
+                    foregroundColor: accent,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 6),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: isReady
+                      ? upd.openReleasePage
+                      : upd.downloadAndInstallUpdate,
+                  child: Text(
+                    isError ? 'Retry' : (isReady ? 'Open Release' : 'Update'),
+                    style: const TextStyle(
+                        fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: 'Dismiss',
+                  constraints: const BoxConstraints(),
+                  padding: const EdgeInsets.all(4),
+                  onPressed: upd.dismissBanner,
+                  icon: const Icon(
+                    Icons.close_rounded,
+                    size: 16,
+                    color: AppTheme.textMuted,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (isDownloading) ...[
+            const SizedBox(height: 8),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(3),
+              child: LinearProgressIndicator(
+                value: upd.downloadProgress > 0 ? upd.downloadProgress : null,
+                minHeight: 4,
+                valueColor: const AlwaysStoppedAnimation<Color>(
+                    AppTheme.accentLight),
+                backgroundColor: AppTheme.surfaceAlt,
+              ),
+            ),
+          ],
         ],
       ),
     );

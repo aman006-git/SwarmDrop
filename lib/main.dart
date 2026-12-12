@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'services/transfer_service.dart';
+import 'services/update_service.dart';
 import 'ui/screens/home_screen.dart';
 import 'ui/theme/app_theme.dart';
 
@@ -19,6 +20,9 @@ class SwarmDropApp extends StatefulWidget {
 
 class _SwarmDropAppState extends State<SwarmDropApp> {
   final TransferService _service = TransferService();
+  late final UpdateService _updateService = UpdateService(
+    onBeforeSelfExit: _service.shutdownForClose,
+  );
 
   @override
   void initState() {
@@ -32,13 +36,17 @@ class _SwarmDropAppState extends State<SwarmDropApp> {
       WakelockPlus.disable();
     } catch (_) {}
     _service.dispose();
+    _updateService.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return ChangeNotifierProvider.value(
-      value: _service,
+    return MultiProvider(
+      providers: [
+        ChangeNotifierProvider<TransferService>.value(value: _service),
+        ChangeNotifierProvider<UpdateService>.value(value: _updateService),
+      ],
       child: MaterialApp(
         title: 'SwarmDrop',
         debugShowCheckedModeBanner: false,
