@@ -31,47 +31,78 @@ class ChunkStore {
   late RandomAccessFile _raf;
   final Uint8List haveBitset;
   Future<void> _writeQueue = Future.value();
+  bool _closed = false;
+  bool _finalized = false;
 
   ChunkStore._(this.destination, this._tmpFile, this._stateFile, this.manifest, this.haveBitset);
 
   static File _sidecarFor(File tmpFile) => File('${tmpFile.path}.swarmdrop');
   static File _tmpFor(File destination) => File('${destination.path}.tmp');
 
+  /// Per-destination-path async mutex so rapid pause -> resume cycles never
+  /// overlap `suspend()`/`close()` with a subsequent `open()` on the same files.
+  static final Map<String, Future<void>> _pathLocks = {};
+
+  static Future<T> _withPathLock<T>(
+      String destinationPath, Future<T> Function() action) async {
+    final prev = _pathLocks[destinationPath] ?? Future.value();
+    final completer = Completer<void>();
+    _pathLocks[destinationPath] = completer.future;
+    try {
+      await prev;
+    } catch (_) {}
+    try {
+      return await action();
+    } finally {
+      completer.complete();
+      if (identical(_pathLocks[destinationPath], completer.future)) {
+        _pathLocks.remove(destinationPath);
+      }
+    }
+  }
+
   /// Opens (creating or resuming) storage for [manifest] at [destinationPath].
   /// All writes go to [destinationPath].tmp until [finalize] is called.
-  static Future<ChunkStore> open(FileManifest manifest, String destinationPath) async {
-    final destination = File(destinationPath);
-    final tmpFile = _tmpFor(destination);
-    final sidecar = _sidecarFor(tmpFile);
-    Uint8List bitset = Uint8List(manifest.chunkCount);
+  static Future<ChunkStore> open(
+      FileManifest manifest, String destinationPath) {
+    return _withPathLock(destinationPath, () async {
+      final destination = File(destinationPath);
+      final tmpFile = _tmpFor(destination);
+      final sidecar = _sidecarFor(tmpFile);
+      Uint8List bitset = Uint8List(manifest.chunkCount);
 
-    if (await tmpFile.exists() && await sidecar.exists()) {
-      // Resume path: trust the sidecar's bitset if it matches this manifest.
-      try {
-        final saved = jsonDecode(await sidecar.readAsString()) as Map<String, dynamic>;
-        if (saved['transferId'] == manifest.transferId) {
-          bitset = Uint8List.fromList(List<int>.from(saved['have'] as List));
+      if (await tmpFile.exists() && await sidecar.exists()) {
+        // Resume path: trust the sidecar's bitset if it matches this manifest.
+        try {
+          final saved =
+              jsonDecode(await sidecar.readAsString()) as Map<String, dynamic>;
+          final savedHave = saved['have'];
+          if (saved['transferId'] == manifest.transferId &&
+              savedHave is List &&
+              savedHave.length == manifest.chunkCount) {
+            bitset = Uint8List.fromList(List<int>.from(savedHave));
+          }
+        } catch (_) {
+          // Corrupt sidecar — start fresh.
+          bitset = Uint8List(manifest.chunkCount);
         }
-      } catch (_) {
-        // Corrupt sidecar — start fresh.
-        bitset = Uint8List(manifest.chunkCount);
+      } else {
+        // Fresh start — create the temp file.
+        await tmpFile.create(recursive: true);
       }
-    } else {
-      // Fresh start — create the temp file.
-      await tmpFile.create(recursive: true);
-    }
 
-    // Use FileMode.append so existing data is NOT truncated on resume.
-    final raf = await tmpFile.open(mode: FileMode.append);
-    // Pre-allocate full size so random-offset writes are always valid.
-    if (await tmpFile.length() != manifest.fileSize) {
-      await raf.truncate(manifest.fileSize);
-    }
+      // Use FileMode.append so existing data is NOT truncated on resume.
+      final raf = await tmpFile.open(mode: FileMode.append);
+      // Pre-allocate full size so random-offset writes are always valid.
+      if (await tmpFile.length() != manifest.fileSize) {
+        await raf.truncate(manifest.fileSize);
+      }
 
-    final store = ChunkStore._(destination, tmpFile, sidecar, manifest, bitset);
-    store._raf = raf;
-    await store._persistState();
-    return store;
+      final store = ChunkStore._(destination, tmpFile, sidecar, manifest, bitset);
+      store._raf = raf;
+      await store._persistState();
+      return store;
+    });
   }
 
   /// The file currently being written to (the .tmp during transfer).
@@ -96,9 +127,14 @@ class ChunkStore {
   /// from the same peer or a different swarm peer.
   int _writesSincePersist = 0;
 
-  Future<bool> writeChunk(int index, List<int> bytes) async {
+  Future<bool> writeChunk(int index, List<int> bytes,
+      {bool skipVerify = false}) async {
+    if (_closed || _finalized) return false;
+    if (index < 0 || index >= manifest.chunks.length) return false;
     final chunk = manifest.chunks[index];
-    if (!await FileChunker.verifyChunk(bytes, chunk)) return false;
+    if (!skipVerify && !await FileChunker.verifyChunk(bytes, chunk)) {
+      return false;
+    }
 
     final prevQueue = _writeQueue;
     final completer = Completer<void>();
@@ -109,11 +145,12 @@ class ChunkStore {
     } catch (_) {}
 
     try {
+      if (_closed || _finalized) return false;
       await _raf.setPosition(chunk.offset);
       await _raf.writeFrom(bytes);
       haveBitset[index] = 1;
       _writesSincePersist++;
-      if (_writesSincePersist >= 50 || isComplete) {
+      if (isComplete || _writesSincePersist >= 100) {
         _writesSincePersist = 0;
         await _persistState();
       }
@@ -126,63 +163,149 @@ class ChunkStore {
   }
 
   Future<void> _persistState() async {
-    await _stateFile.writeAsString(jsonEncode({
-      'transferId': manifest.transferId,
-      'fileName': manifest.fileName,
-      'have': haveBitset.toList(),
-    }));
+    try {
+      await _stateFile.writeAsString(jsonEncode({
+        'transferId': manifest.transferId,
+        'fileName': manifest.fileName,
+        'have': haveBitset.toList(),
+      }));
+    } catch (_) {}
   }
 
   /// Call once [isComplete]: flushes, closes the RAF, renames the .tmp
   /// file to the final destination, and deletes the sidecar.
   Future<void> finalize() async {
-    await _writeQueue;
-    await _raf.flush();
-    await _raf.close();
-    // Rename .tmp → final destination (atomic on most file systems).
-    await _tmpFile.rename(destination.path);
+    final prevQueue = _writeQueue;
+    final completer = Completer<void>();
+    _writeQueue = completer.future;
+
+    try {
+      await prevQueue;
+    } catch (_) {}
+
+    if (_finalized || _closed) {
+      completer.complete();
+      return;
+    }
+    _finalized = true;
+    _closed = true;
+
+    try {
+      await _raf.flush();
+      await _raf.close();
+    } catch (_) {}
+
+    // Rename .tmp → final destination (with retries for Windows file lock release).
+    int retries = 0;
+    while (retries < 10) {
+      try {
+        if (await destination.exists()) {
+          try {
+            await destination.delete();
+          } catch (_) {}
+        }
+        await _tmpFile.rename(destination.path);
+        break;
+      } catch (_) {
+        retries++;
+        if (retries >= 10) {
+          // Fallback: copy and delete
+          try {
+            if (await _tmpFile.exists()) {
+              await _tmpFile.copy(destination.path);
+              await _tmpFile.delete();
+            }
+          } catch (_) {}
+        } else {
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+        }
+      }
+    }
     // Sidecar is no longer needed.
-    if (await _stateFile.exists()) await _stateFile.delete();
+    if (await _stateFile.exists()) {
+      try {
+        await _stateFile.delete();
+      } catch (_) {}
+    }
+    completer.complete();
   }
 
   /// Call when the connection is lost unexpectedly (not a user cancel):
   /// persists the current bitset and closes the RAF, but leaves both the
   /// .tmp file and .swarmdrop sidecar on disk so the transfer can be
   /// resumed if the sender reconnects with the same transferId.
-  Future<void> suspend() async {
-    await _writeQueue;
-    await _persistState(); // ensure latest bitset is on disk
-    try { await _raf.close(); } catch (_) {}
-    // Files are intentionally kept on disk for resumption.
+  Future<void> suspend() {
+    return _withPathLock(destination.path, () async {
+      final prevQueue = _writeQueue;
+      final completer = Completer<void>();
+      _writeQueue = completer.future;
+
+      try {
+        await prevQueue;
+      } catch (_) {}
+
+      if (_closed || _finalized) {
+        completer.complete();
+        return;
+      }
+      _closed = true;
+
+      try {
+        await _persistState();
+        await _raf.close();
+      } catch (_) {}
+      finally {
+        completer.complete();
+      }
+    });
   }
 
   /// Call on cancellation: deletes the .tmp file and the sidecar so no
   /// partial/debris files are left on disk.
-  Future<void> close() async {
-    await _writeQueue;
-    try { await _raf.close(); } catch (_) {}
-    // Delete the incomplete temp file — user cancelled, don't leave debris.
-    if (await _tmpFile.exists()) {
-      try { await _tmpFile.delete(); } catch (_) {}
-    }
-    // Delete the sidecar as well.
-    if (await _stateFile.exists()) {
-      try { await _stateFile.delete(); } catch (_) {}
-    }
+  Future<void> close() {
+    return _withPathLock(destination.path, () async {
+      final prevQueue = _writeQueue;
+      final completer = Completer<void>();
+      _writeQueue = completer.future;
+
+      try {
+        await prevQueue;
+      } catch (_) {}
+
+      if (_closed || _finalized) {
+        completer.complete();
+        return;
+      }
+      _closed = true;
+
+      try {
+        await _raf.close();
+      } catch (_) {}
+
+      if (await _tmpFile.exists()) {
+        try { await _tmpFile.delete(); } catch (_) {}
+      }
+      if (await _stateFile.exists()) {
+        try { await _stateFile.delete(); } catch (_) {}
+      }
+      completer.complete();
+    });
   }
 
   /// Deletes the .tmp and .swarmdrop files for a suspended session whose
   /// [ChunkStore] instance is no longer in memory (paused → explicit cancel).
   /// [destinationPath] is the intended final path (e.g. /…/video.mp4).
-  static Future<void> deleteOrphanedFiles(String destinationPath) async {
-    final destination = File(destinationPath);
-    final tmpFile = _tmpFor(destination);
-    final sidecar = _sidecarFor(tmpFile);
-    if (await tmpFile.exists()) {
-      try { await tmpFile.delete(); } catch (_) {}
-    }
-    if (await sidecar.exists()) {
-      try { await sidecar.delete(); } catch (_) {}
-    }
+  static Future<void> deleteOrphanedFiles(String destinationPath) {
+    return _withPathLock(destinationPath, () async {
+      final destination = File(destinationPath);
+      final tmpFile = _tmpFor(destination);
+      final sidecar = _sidecarFor(tmpFile);
+      if (await tmpFile.exists()) {
+        try { await tmpFile.delete(); } catch (_) {}
+      }
+      if (await sidecar.exists()) {
+        try { await sidecar.delete(); } catch (_) {}
+      }
+    });
   }
 }

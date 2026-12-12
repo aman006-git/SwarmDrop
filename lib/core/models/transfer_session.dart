@@ -13,6 +13,12 @@ enum TransferStatus {
   cancelled,
 }
 
+enum TurnSharingState {
+  none,
+  activeTurn,
+  waitingTurn,
+}
+
 /// Live state for one file transfer. [haveBitset] is the "mathematical"
 /// record of exactly which chunks are confirmed-received: bit N set means
 /// chunk N's bytes are on disk and hash-verified. This is what gets
@@ -28,7 +34,11 @@ class TransferSession {
   TransferStatus status;
   bool userPaused;
   int bytesTransferred;
+  double bytesPerSecond = 0;
+  TurnSharingState turnState = TurnSharingState.none;
   DateTime lastUpdate;
+  DateTime? _speedSampleAt;
+  int _speedSampleBytes = 0;
   String? errorMessage;
 
   /// deviceId -> set of chunk indices known to be held by that peer.
@@ -52,9 +62,11 @@ class TransferSession {
   })  : haveBitset = haveBitset ?? Uint8List(manifest.chunkCount),
         lastUpdate = DateTime.now();
 
-  bool hasChunk(int index) => haveBitset[index] == 1;
+  bool hasChunk(int index) =>
+      index >= 0 && index < haveBitset.length && haveBitset[index] == 1;
 
   void markHave(int index) {
+    if (index < 0 || index >= haveBitset.length) return;
     haveBitset[index] = 1;
     recalculateBytesTransferred();
     lastUpdate = DateTime.now();
@@ -88,8 +100,49 @@ class TransferSession {
           if (haveBitset[i] == 1) i
       ];
 
-  double get progress =>
-      manifest.fileSize == 0 ? 0 : bytesTransferred / manifest.fileSize;
+  double get progress => manifest.fileSize == 0
+      ? (status == TransferStatus.completed ? 1.0 : 0.0)
+      : bytesTransferred / manifest.fileSize;
 
   bool get isComplete => missingChunks.isEmpty;
+
+  Duration? get eta {
+    if (status != TransferStatus.transferring || bytesPerSecond < 1024) {
+      return null;
+    }
+    final remaining = manifest.fileSize - bytesTransferred;
+    if (remaining <= 0) return Duration.zero;
+    return Duration(seconds: (remaining / bytesPerSecond).ceil());
+  }
+
+  void updateSpeedSample([DateTime? now]) {
+    final ts = now ?? DateTime.now();
+    if (_speedSampleAt == null) {
+      _speedSampleAt = ts;
+      _speedSampleBytes = bytesTransferred;
+      return;
+    }
+    final elapsedMs = ts.difference(_speedSampleAt!).inMilliseconds;
+    if (elapsedMs < 250) return;
+
+    final deltaBytes = bytesTransferred - _speedSampleBytes;
+    if (deltaBytes > 0) {
+      final instantRate = deltaBytes / (elapsedMs / 1000.0);
+      bytesPerSecond = bytesPerSecond <= 0
+          ? instantRate
+          : (0.35 * instantRate) + (0.65 * bytesPerSecond);
+    } else if (elapsedMs >= 1500) {
+      bytesPerSecond *= 0.5;
+      if (bytesPerSecond < 512) bytesPerSecond = 0;
+    }
+    _speedSampleAt = ts;
+    _speedSampleBytes = bytesTransferred;
+  }
+
+  void resetMetrics() {
+    bytesPerSecond = 0;
+    turnState = TurnSharingState.none;
+    _speedSampleAt = null;
+    _speedSampleBytes = bytesTransferred;
+  }
 }

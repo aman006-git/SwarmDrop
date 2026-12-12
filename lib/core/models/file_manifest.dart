@@ -17,6 +17,15 @@ class FileManifest {
   final List<ChunkInfo> chunks;
   final String senderId;
 
+  /// Safe relative path inside a batch/folder send (POSIX `/` separators),
+  /// empty for standalone file transfers.
+  final String relativePath;
+
+  /// Optional batch identifier linking files sent together in one drop/pick.
+  final String? batchId;
+  final int? batchCount;
+  final int? batchTotalBytes;
+
   const FileManifest({
     required this.transferId,
     required this.fileName,
@@ -25,6 +34,10 @@ class FileManifest {
     required this.fileSha256,
     required this.chunks,
     required this.senderId,
+    this.relativePath = '',
+    this.batchId,
+    this.batchCount,
+    this.batchTotalBytes,
   });
 
   int get chunkCount => chunks.length;
@@ -69,6 +82,10 @@ class FileManifest {
       'chunkCount': chunkCount,
       'chunks':
           hasHashes ? chunks.map((c) => c.toJson()).toList() : <dynamic>[],
+      if (relativePath.isNotEmpty) 'relativePath': relativePath,
+      if (batchId != null && batchId!.isNotEmpty) 'batchId': batchId,
+      if (batchCount != null) 'batchCount': batchCount,
+      if (batchTotalBytes != null) 'batchTotalBytes': batchTotalBytes,
     };
   }
 
@@ -79,6 +96,10 @@ class FileManifest {
     final chunkSize = json['chunkSize'] as int;
     final fileSha256 = json['fileSha256'] as String? ?? '';
     final senderId = json['senderId'] as String;
+    final relativePath = json['relativePath'] as String? ?? '';
+    final batchId = json['batchId'] as String?;
+    final batchCount = (json['batchCount'] as num?)?.toInt();
+    final batchTotalBytes = (json['batchTotalBytes'] as num?)?.toInt();
 
     List<ChunkInfo> chunks;
     if (json['chunks'] != null && (json['chunks'] as List).isNotEmpty) {
@@ -97,6 +118,10 @@ class FileManifest {
       fileSha256: fileSha256,
       senderId: senderId,
       chunks: chunks,
+      relativePath: relativePath,
+      batchId: batchId,
+      batchCount: batchCount,
+      batchTotalBytes: batchTotalBytes,
     );
   }
 }

@@ -20,7 +20,7 @@ class PeerInfo {
   }) : lastSeen = lastSeen ?? DateTime.now();
 
   bool get isStale =>
-      DateTime.now().difference(lastSeen) > const Duration(seconds: 18);
+      DateTime.now().difference(lastSeen) > const Duration(seconds: 8);
 
   Map<String, dynamic> toJson() => {
         'deviceId': deviceId,
@@ -38,8 +38,8 @@ class PeerInfo {
         (p) => p.name == json['platform'],
         orElse: () => DevicePlatform.unknown,
       ),
-      ip: ipOverride ?? json['ip'] as String,
-      tcpPort: json['tcpPort'] as int,
+      ip: ipOverride ?? (json['ip'] as String? ?? ''),
+      tcpPort: (json['tcpPort'] as num?)?.toInt() ?? 51821,
     );
   }
 }

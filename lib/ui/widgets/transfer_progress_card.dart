@@ -31,6 +31,39 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
     return '${val.toStringAsFixed(val < 10 && i > 0 ? 1 : 0)} ${units[i]}';
   }
 
+  String _formatSpeed(double bytesPerSecond) {
+    if (bytesPerSecond < 1024) return '';
+    return '${_formatBytes(bytesPerSecond.round())}/s';
+  }
+
+  String _formatEta(Duration eta) {
+    if (eta.inHours >= 1) {
+      final h = eta.inHours;
+      final m = eta.inMinutes.remainder(60);
+      return '${h}h ${m}m left';
+    }
+    if (eta.inMinutes >= 1) {
+      final m = eta.inMinutes;
+      final s = eta.inSeconds.remainder(60);
+      return '${m}m ${s}s left';
+    }
+    return '${eta.inSeconds}s left';
+  }
+
+  String _subtitleText(TransferSession session) {
+    final m = session.manifest;
+    final base =
+        '${_formatBytes(session.bytesTransferred)} of ${_formatBytes(m.fileSize)}';
+    if (session.status != TransferStatus.transferring) return base;
+    final speed = _formatSpeed(session.bytesPerSecond);
+    final eta = session.eta;
+    if (speed.isEmpty) return base;
+    if (eta != null && eta.inSeconds > 0) {
+      return '$base · $speed · ${_formatEta(eta)}';
+    }
+    return '$base · $speed';
+  }
+
   void _openFile() async {
     final path = widget.session.savePath;
     if (path.isEmpty) return;
@@ -43,7 +76,18 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
       }
       return;
     }
-    await OpenFilex.open(path);
+    final result = await OpenFilex.open(path);
+    if (result.type != ResultType.done && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            result.message.isNotEmpty
+                ? result.message
+                : 'Unable to open file',
+          ),
+        ),
+      );
+    }
   }
 
   /// Runs [action] and then sets _busy for 600 ms so subsequent button
@@ -66,16 +110,21 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
     final isActive = session.status == TransferStatus.transferring ||
         session.status == TransferStatus.negotiating;
     final isPaused = session.status == TransferStatus.paused;
+    final isFailed = session.status == TransferStatus.failed;
     final isCompleted = session.status == TransferStatus.completed;
 
-    final cardColor = isPaused
-        ? AppTheme.warning.withValues(alpha: 0.05)
-        : AppTheme.surface;
-    final progressColor = isPaused
-        ? AppTheme.warning
-        : (isCompleted
-            ? AppTheme.success
-            : (isSending ? AppTheme.accent : AppTheme.accentLight));
+    final cardColor = isFailed
+        ? AppTheme.danger.withValues(alpha: 0.05)
+        : (isPaused
+            ? AppTheme.warning.withValues(alpha: 0.05)
+            : AppTheme.surface);
+    final progressColor = isFailed
+        ? AppTheme.danger
+        : (isPaused
+            ? AppTheme.warning
+            : (isCompleted
+                ? AppTheme.success
+                : (isSending ? AppTheme.accent : AppTheme.accentLight)));
 
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 5),
@@ -83,9 +132,13 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
       decoration: BoxDecoration(
         color: cardColor,
         borderRadius: BorderRadius.circular(12),
-        border: isPaused
-            ? Border.all(color: AppTheme.warning.withValues(alpha: 0.4), width: 1.0)
-            : Border.all(color: AppTheme.border, width: 1.0),
+        border: isFailed
+            ? Border.all(
+                color: AppTheme.danger.withValues(alpha: 0.45), width: 1.0)
+            : (isPaused
+                ? Border.all(
+                    color: AppTheme.warning.withValues(alpha: 0.4), width: 1.0)
+                : Border.all(color: AppTheme.border, width: 1.0)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -101,11 +154,15 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Icon(
-                  isPaused
-                      ? Icons.wifi_off_rounded
-                      : (isSending
-                          ? Icons.arrow_upward_rounded
-                          : Icons.arrow_downward_rounded),
+                  isFailed
+                      ? Icons.error_outline_rounded
+                      : (isPaused
+                          ? (session.userPaused
+                              ? Icons.pause_rounded
+                              : Icons.wifi_off_rounded)
+                          : (isSending
+                              ? Icons.arrow_upward_rounded
+                              : Icons.arrow_downward_rounded)),
                   color: progressColor,
                   size: 16,
                 ),
@@ -115,6 +172,21 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    if (m.relativePath.isNotEmpty &&
+                        m.relativePath.contains('/') &&
+                        m.relativePath != m.fileName) ...[
+                      Text(
+                        m.relativePath.substring(
+                            0, m.relativePath.lastIndexOf('/')),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: AppTheme.accentLight,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
                     Text(
                       m.fileName,
                       overflow: TextOverflow.ellipsis,
@@ -127,10 +199,13 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${_formatBytes(session.bytesTransferred)} of ${_formatBytes(m.fileSize)}',
+                      _subtitleText(session),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: AppTheme.textMuted,
                         fontSize: 11.5,
+                        fontFeatures: [FontFeature.tabularFigures()],
                       ),
                     ),
                   ],
@@ -196,7 +271,7 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                           ),
                         ),
                       ),
-                    ] else if (isPaused) ...[
+                    ] else if (isPaused || isFailed) ...[
                       const SizedBox(width: 8),
                       InkWell(
                         onTap: () => _act(() {
@@ -217,18 +292,18 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                               width: 1,
                             ),
                           ),
-                          child: const Row(
+                          child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(
+                              const Icon(
                                 Icons.play_arrow_rounded,
                                 color: AppTheme.accentLight,
                                 size: 15,
                               ),
-                              SizedBox(width: 3),
+                              const SizedBox(width: 3),
                               Text(
-                                'Resume',
-                                style: TextStyle(
+                                isFailed ? 'Retry' : 'Resume',
+                                style: const TextStyle(
                                   color: AppTheme.accentLight,
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w600,
@@ -243,7 +318,11 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                         onTap: () => _act(() {
                           final svc = Provider.of<TransferService>(context,
                               listen: false);
-                          svc.cancelTransfer(m.transferId);
+                          if (isFailed) {
+                            svc.dismissTransfer(m.transferId);
+                          } else {
+                            svc.cancelTransfer(m.transferId);
+                          }
                         }),
                         borderRadius: BorderRadius.circular(8),
                         child: Container(
@@ -288,7 +367,7 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                         onTap: () => _act(() {
                           final svc = Provider.of<TransferService>(context,
                               listen: false);
-                          svc.cancelTransfer(m.transferId);
+                          svc.dismissTransfer(m.transferId);
                         }),
                         borderRadius: BorderRadius.circular(8),
                         child: Container(
@@ -332,7 +411,35 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
               ),
             ],
           ),
-          if (isPaused) ...[
+          if (isFailed) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: AppTheme.danger.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.error_outline_rounded,
+                      size: 13, color: AppTheme.danger.withValues(alpha: 0.9)),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      session.errorMessage ?? 'Transfer failed — tap Retry',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: AppTheme.danger.withValues(alpha: 0.95),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ] else if (isPaused) ...[
             const SizedBox(height: 8),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -342,15 +449,25 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
               ),
               child: Row(
                 children: [
-                  Icon(Icons.pause_circle_outline_rounded,
-                      size: 13, color: AppTheme.warning.withValues(alpha: 0.9)),
+                  Icon(
+                      session.userPaused
+                          ? Icons.pause_circle_outline_rounded
+                          : Icons.wifi_off_rounded,
+                      size: 13,
+                      color: AppTheme.warning.withValues(alpha: 0.9)),
                   const SizedBox(width: 6),
-                  Text(
-                    'Transfer paused — tap Resume to continue',
-                    style: TextStyle(
-                      color: AppTheme.warning.withValues(alpha: 0.95),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
+                  Expanded(
+                    child: Text(
+                      session.userPaused
+                          ? 'Transfer paused — tap Resume to continue'
+                          : 'Connection interrupted — tap Resume to retry',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: AppTheme.warning.withValues(alpha: 0.95),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
                 ],

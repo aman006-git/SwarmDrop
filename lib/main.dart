@@ -24,14 +24,13 @@ class _SwarmDropAppState extends State<SwarmDropApp> {
   void initState() {
     super.initState();
     _service.initialize();
-    // Large transfers can take a while — don't let the screen sleep
-    // mid-swarm on the sending device.
-    WakelockPlus.enable();
   }
 
   @override
   void dispose() {
-    WakelockPlus.disable();
+    try {
+      WakelockPlus.disable();
+    } catch (_) {}
     _service.dispose();
     super.dispose();
   }

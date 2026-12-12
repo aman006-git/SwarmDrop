@@ -9,6 +9,8 @@ class PeerTile extends StatelessWidget {
   final PeerInfo peer;
   final bool selected;
   final PeerConnectionState connectionState;
+  final bool autoAccept;
+  final bool dropHovered;
   final VoidCallback onTap;
 
   const PeerTile({
@@ -17,6 +19,8 @@ class PeerTile extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.connectionState = PeerConnectionState.idle,
+    this.autoAccept = false,
+    this.dropHovered = false,
   });
 
   IconData get _icon {
@@ -35,17 +39,19 @@ class PeerTile extends StatelessWidget {
     final isConnected = connectionState == PeerConnectionState.connected;
     final isConnecting = connectionState == PeerConnectionState.connecting;
     final isFailed = connectionState == PeerConnectionState.failed;
-    final isHighlighted = selected || isConnected;
+    final isHighlighted = selected || isConnected || dropHovered;
 
-    final Color borderColor = isConnected
-        ? AppTheme.success.withValues(alpha: 0.5)
-        : (isConnecting
-            ? AppTheme.accent.withValues(alpha: 0.6)
-            : (isFailed
-                ? AppTheme.danger.withValues(alpha: 0.5)
-                : (selected
-                    ? AppTheme.accent.withValues(alpha: 0.6)
-                    : AppTheme.border)));
+    final Color borderColor = dropHovered
+        ? AppTheme.accentLight
+        : (isConnected
+            ? AppTheme.success.withValues(alpha: 0.5)
+            : (isConnecting
+                ? AppTheme.accent.withValues(alpha: 0.6)
+                : (isFailed
+                    ? AppTheme.danger.withValues(alpha: 0.5)
+                    : (selected
+                        ? AppTheme.accent.withValues(alpha: 0.6)
+                        : AppTheme.border))));
 
     final Color iconBoxBg = isConnected
         ? AppTheme.success.withValues(alpha: 0.12)
@@ -72,7 +78,7 @@ class PeerTile extends StatelessWidget {
             borderRadius: BorderRadius.circular(12),
             border: Border.all(
               color: borderColor,
-              width: 1.0,
+              width: dropHovered ? 1.5 : 1.0,
             ),
           ),
           child: Row(
@@ -94,6 +100,8 @@ class PeerTile extends StatelessWidget {
                   children: [
                     Text(
                       peer.deviceName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         fontWeight: FontWeight.w600,
                         fontSize: 14.5,
@@ -104,16 +112,39 @@ class PeerTile extends StatelessWidget {
                     const SizedBox(height: 2),
                     Row(
                       children: [
-                        Text(
-                          peer.ip,
-                          style: const TextStyle(
-                            color: AppTheme.textMuted,
-                            fontSize: 12,
+                        Flexible(
+                          child: Text(
+                            peer.ip,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: AppTheme.textMuted,
+                              fontSize: 12,
+                            ),
                           ),
                         ),
                         if (connectionState != PeerConnectionState.idle) ...[
                           const SizedBox(width: 6),
-                          _ConnectionBadge(state: connectionState),
+                          Flexible(child: _ConnectionBadge(state: connectionState)),
+                        ],
+                        if (autoAccept && isConnected) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: AppTheme.accent.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: const Text(
+                              'Auto-accept',
+                              style: TextStyle(
+                                color: AppTheme.accentLight,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
                         ],
                       ],
                     ),
@@ -207,21 +238,11 @@ class _ConnectionBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     switch (state) {
       case PeerConnectionState.connecting:
-        return const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              '· Connecting… ',
-              style: TextStyle(color: AppTheme.accentLight, fontSize: 11),
-            ),
-            Text(
-              '(tap to cancel)',
-              style: TextStyle(
-                color: AppTheme.textMuted,
-                fontSize: 11,
-              ),
-            ),
-          ],
+        return const Text(
+          '· Connecting…',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: AppTheme.accentLight, fontSize: 11),
         );
       case PeerConnectionState.connected:
         return const Text(

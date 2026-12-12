@@ -27,10 +27,17 @@ class SwarmCoordinator {
   final Map<String, Set<int>> _peerHave = {};
 
   final Map<String, PeerInfo> _peerInfo = {};
+  int _rrCursor = 0;
 
   SwarmCoordinator(this.transferId);
 
-  void addPeer(PeerInfo info, PeerConnection conn, {bool isSeed = false, int chunkCount = 0}) {
+  void addPeer(
+    PeerInfo info,
+    PeerConnection conn, {
+    bool isSeed = false,
+    int chunkCount = 0,
+    bool sendPeerList = true,
+  }) {
     _connections[info.deviceId] = conn;
     _peerInfo[info.deviceId] = info;
     if (isSeed && chunkCount > 0) {
@@ -39,17 +46,36 @@ class SwarmCoordinator {
       _peerHave.putIfAbsent(info.deviceId, () => <int>{});
     }
 
-    // Tell the new peer about everyone else already in the swarm so it can
-    // open direct connections to them (not just to us).
+    if (sendPeerList) {
+      sendPeerListTo(info.deviceId);
+    }
+  }
+
+  /// Sends the current list of other swarm peers to [targetDeviceId].
+  void sendPeerListTo(String targetDeviceId) {
+    final conn = _connections[targetDeviceId];
+    if (conn == null) return;
+    final others = _peerInfo.values
+        .where((p) => p.deviceId != targetDeviceId)
+        .map((p) => p.toJson())
+        .toList();
+    if (others.isEmpty) return;
     conn.sendJson({
       'type': MsgType.peerList,
       'transferId': transferId,
-      'peers': _peerInfo.values
-          .where((p) => p.deviceId != info.deviceId)
-          .map((p) => p.toJson())
-          .toList(),
+      'peers': others,
     });
   }
+
+  /// Broadcasts the current peer list to every connected member so earlier
+  /// peers learn about newly joined receivers.
+  void broadcastPeerLists() {
+    for (final id in List.of(_connections.keys)) {
+      sendPeerListTo(id);
+    }
+  }
+
+  PeerInfo? peerInfoFor(String deviceId) => _peerInfo[deviceId];
 
   void removePeer(String deviceId) {
     _connections.remove(deviceId);
@@ -57,13 +83,39 @@ class SwarmCoordinator {
     _peerHave.remove(deviceId);
   }
 
+  void removeConnection(PeerConnection conn) {
+    String? devIdToRemove;
+    for (final entry in _connections.entries) {
+      if (entry.value == conn) {
+        devIdToRemove = entry.key;
+        break;
+      }
+    }
+    if (devIdToRemove != null) {
+      removePeer(devIdToRemove);
+    }
+  }
+
   /// Records that [deviceId] now has [chunkIndex] and fans the news out to
   /// every other connected node so they can request it directly from
   /// [deviceId] instead of queueing behind the original sender.
-  void recordHaveAndBroadcast(String deviceId, int chunkIndex, {String? excludeId}) {
-    _peerHave.putIfAbsent(deviceId, () => <int>{}).add(chunkIndex);
+  ///
+  /// Deduplicates already-known chunks so gossip never loops infinitely.
+  void recordHaveAndBroadcast(
+    String deviceId,
+    int chunkIndex, {
+    String? excludeId,
+    String? fromPeerId,
+  }) {
+    final added =
+        _peerHave.putIfAbsent(deviceId, () => <int>{}).add(chunkIndex);
+    if (!added) return;
     for (final entry in _connections.entries) {
-      if (entry.key == deviceId || entry.key == excludeId) continue;
+      if (entry.key == deviceId ||
+          entry.key == excludeId ||
+          entry.key == fromPeerId) {
+        continue;
+      }
       entry.value.sendJson({
         'type': MsgType.have,
         'transferId': transferId,
@@ -77,16 +129,22 @@ class SwarmCoordinator {
     _peerHave[deviceId] = indices.toSet();
   }
 
-  /// Best node to ask for [chunkIndex] right now: prefers whichever
-  /// connected peer already has it (spreads load / enables swarming);
+  /// Best node to ask for [chunkIndex] right now: round-robins across
+  /// connected peers that already have it (spreads load / enables swarming);
   /// falls back to null if nobody visible does yet.
   String? bestSourceFor(int chunkIndex, {String? excludeId}) {
+    final candidates = <String>[];
     for (final entry in _peerHave.entries) {
       if (entry.key == excludeId) continue;
       if (!_connections.containsKey(entry.key)) continue;
-      if (entry.value.contains(chunkIndex)) return entry.key;
+      if (entry.value.contains(chunkIndex)) {
+        candidates.add(entry.key);
+      }
     }
-    return null;
+    if (candidates.isEmpty) return null;
+    final chosen = candidates[_rrCursor % candidates.length];
+    _rrCursor++;
+    return chosen;
   }
 
   PeerConnection? connectionFor(String deviceId) => _connections[deviceId];

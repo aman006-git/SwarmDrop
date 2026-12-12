@@ -1,11 +1,15 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/models/file_manifest.dart';
 import '../../core/models/peer_info.dart';
+import '../../core/models/text_snippet.dart';
 import '../../core/models/transfer_session.dart';
 import '../../services/transfer_service.dart';
 import '../theme/app_theme.dart';
@@ -21,16 +25,29 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  BuildContext? _activeOfferDialogContext;
+  Route<dynamic>? _activeOfferDialogRoute;
   String? _activeOfferTransferId;
+  Future<void> _offerDialogQueue = Future.value();
+  final Set<String> _cancelledOfferIds = {};
 
-  BuildContext? _activePairDialogContext;
+  Route<dynamic>? _activePairDialogRoute;
   String? _activePairRequesterId;
+  Future<void> _pairDialogQueue = Future.value();
+  final Set<String> _cancelledPairIds = {};
+
+  bool _draggingWindow = false;
+  String? _hoveredDropPeerId;
+  final Set<String> _expandedBatches = {};
+  final Map<String, GlobalKey> _peerTileKeys = {};
+
+  bool get _isDesktop =>
+      Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final svc = Provider.of<TransferService>(context, listen: false);
       svc.onIncomingOfferPrompt = _showIncomingOfferDialog;
       svc.onOfferCancelledPrompt = _handleOfferCancelled;
@@ -39,153 +56,250 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  void _removeDialogRoute(Route<dynamic>? route) {
+    if (route == null || !mounted) return;
+    if (route.isActive) {
+      Navigator.of(context, rootNavigator: true).removeRoute(route);
+    }
+  }
+
   void _handlePairRequestCancelled(String requesterId) {
-    if (_activePairRequesterId == requesterId &&
-        _activePairDialogContext != null) {
-      if (Navigator.canPop(_activePairDialogContext!)) {
-        Navigator.pop(_activePairDialogContext!, false);
-      }
+    if (_activePairRequesterId == requesterId) {
+      _removeDialogRoute(_activePairDialogRoute);
       _activePairRequesterId = null;
-      _activePairDialogContext = null;
+      _activePairDialogRoute = null;
+    } else {
+      _cancelledPairIds.add(requesterId);
     }
   }
 
   void _handleOfferCancelled(String transferId) {
-    if (_activeOfferTransferId == transferId &&
-        _activeOfferDialogContext != null) {
-      if (Navigator.canPop(_activeOfferDialogContext!)) {
-        Navigator.pop(_activeOfferDialogContext!, false);
-      }
+    if (_activeOfferTransferId == transferId) {
+      _removeDialogRoute(_activeOfferDialogRoute);
       _activeOfferTransferId = null;
-      _activeOfferDialogContext = null;
+      _activeOfferDialogRoute = null;
+    } else {
+      _cancelledOfferIds.add(transferId);
     }
   }
 
-  Future<bool> _showIncomingOfferDialog(
+  Future<IncomingOfferDecision?> _showIncomingOfferDialog(
+      FileManifest manifest, PeerInfo from) {
+    final completer = Completer<IncomingOfferDecision?>();
+    _offerDialogQueue = _offerDialogQueue.then((_) async {
+      final res = await _presentIncomingOfferDialog(manifest, from);
+      if (!completer.isCompleted) completer.complete(res);
+    }).catchError((_) {
+      if (!completer.isCompleted) {
+        completer.complete(const IncomingOfferDecision(accepted: false));
+      }
+    });
+    return completer.future;
+  }
+
+  Future<IncomingOfferDecision?> _presentIncomingOfferDialog(
       FileManifest manifest, PeerInfo from) async {
+    if (_cancelledOfferIds.remove(manifest.transferId) || !mounted) {
+      return const IncomingOfferDecision(accepted: false);
+    }
     _activeOfferTransferId = manifest.transferId;
-    final result = await showDialog<bool>(
+    final isBatch = manifest.batchId != null && (manifest.batchCount ?? 1) > 1;
+    final displayBytes = isBatch
+        ? (manifest.batchTotalBytes ?? manifest.fileSize)
+        : manifest.fileSize;
+    final displayTitle = isBatch
+        ? '${manifest.batchCount} files'
+        : manifest.fileName;
+    final displaySub = isBatch
+        ? '${_formatBytes(displayBytes)} total · includes ${manifest.relativePath.isNotEmpty ? manifest.relativePath : manifest.fileName}'
+        : _formatBytes(displayBytes);
+    bool alwaysAccept = false;
+
+    final result = await showDialog<IncomingOfferDecision>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) {
-        _activeOfferDialogContext = ctx;
-        return AlertDialog(
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          title: Row(
-            children: [
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: AppTheme.accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Icon(Icons.download_rounded,
-                    color: AppTheme.accent, size: 20),
-              ),
-              const SizedBox(width: 12),
-              const Expanded(
-                child: Text(
-                  'Incoming File Offer',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: -0.2,
-                    color: AppTheme.cardTextPrimary,
+        _activeOfferDialogRoute = ModalRoute.of(ctx);
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14)),
+            title: Row(
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: AppTheme.accent.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Icon(
+                    isBatch
+                        ? Icons.folder_zip_outlined
+                        : Icons.download_rounded,
+                    color: AppTheme.accent,
+                    size: 20,
                   ),
                 ),
-              ),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '${from.deviceName} (${from.ip}) wants to send you a file:',
-                style: const TextStyle(
-                  color: AppTheme.textSecondary,
-                  fontSize: 13,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: AppTheme.surfaceAlt,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: AppTheme.border, width: 1.0),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.insert_drive_file_outlined,
-                        color: AppTheme.accentLight, size: 24),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            manifest.fileName,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 13.5,
-                              color: AppTheme.cardTextPrimary,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            _formatBytes(manifest.fileSize),
-                            style: const TextStyle(
-                              color: AppTheme.textMuted,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ],
-                      ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    isBatch ? 'Incoming Batch Offer' : 'Incoming File Offer',
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.2,
+                      color: AppTheme.cardTextPrimary,
                     ),
-                  ],
+                  ),
+                ),
+              ],
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  isBatch
+                      ? '${from.deviceName} (${from.ip}) wants to send you ${manifest.batchCount} files:'
+                      : '${from.deviceName} (${from.ip}) wants to send you a file:',
+                  style: const TextStyle(
+                    color: AppTheme.textSecondary,
+                    fontSize: 13,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: AppTheme.surfaceAlt,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: AppTheme.border, width: 1.0),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        isBatch
+                            ? Icons.inventory_2_outlined
+                            : Icons.insert_drive_file_outlined,
+                        color: AppTheme.accentLight,
+                        size: 24,
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              displayTitle,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13.5,
+                                color: AppTheme.cardTextPrimary,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              displaySub,
+                              style: const TextStyle(
+                                color: AppTheme.textMuted,
+                                fontSize: 11.5,
+                              ),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () =>
+                      setDialogState(() => alwaysAccept = !alwaysAccept),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: Checkbox(
+                            value: alwaysAccept,
+                            activeColor: AppTheme.accent,
+                            onChanged: (v) => setDialogState(
+                                () => alwaysAccept = v ?? false),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Always accept from ${from.deviceName}',
+                            style: const TextStyle(
+                              color: AppTheme.textSecondary,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(
+                  ctx,
+                  const IncomingOfferDecision(accepted: false),
+                ),
+                child: const Text('Decline',
+                    style: TextStyle(color: AppTheme.danger)),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.accent,
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8)),
+                ),
+                onPressed: () => Navigator.pop(
+                  ctx,
+                  IncomingOfferDecision(
+                    accepted: true,
+                    alwaysAcceptPeer: alwaysAccept,
+                  ),
+                ),
+                child: Text(
+                  isBatch ? 'Accept All' : 'Accept',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
               ),
             ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Decline',
-                  style: TextStyle(color: AppTheme.danger)),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.accent,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8)),
-              ),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text(
-                'Accept',
-                style: TextStyle(fontWeight: FontWeight.w600),
-              ),
-            ),
-          ],
         );
       },
     );
-    _activeOfferTransferId = null;
-    _activeOfferDialogContext = null;
-    return result ?? false;
+    if (_activeOfferTransferId == manifest.transferId) {
+      _activeOfferTransferId = null;
+      _activeOfferDialogRoute = null;
+    }
+    return result ?? const IncomingOfferDecision(accepted: false);
   }
 
-  Future<void> _pickAndSend(TransferService svc) async {
-    final targets = svc.peers
-        .where((p) =>
-            svc.peerConnectionStatus[p.deviceId] ==
-            PeerConnectionState.connected)
-        .toList();
+  List<PeerInfo> _connectedTargets(TransferService svc) => svc.peers
+      .where((p) =>
+          svc.peerConnectionStatus[p.deviceId] ==
+          PeerConnectionState.connected)
+      .toList();
+
+  Future<void> _pickAndSend(TransferService svc,
+      {List<PeerInfo>? overrideTargets}) async {
+    final targets = overrideTargets ?? _connectedTargets(svc);
 
     if (targets.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -211,37 +325,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (!mounted) return;
 
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => PopScope(
-        canPop: false,
-        child: AlertDialog(
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          content: const Row(
-            children: [
-              SizedBox(
-                width: 24,
-                height: 24,
-                child: CircularProgressIndicator(strokeWidth: 2.5),
-              ),
-              SizedBox(width: 16),
-              Expanded(
-                child: Text(
-                  'Preparing transfer…',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w500,
-                    fontSize: 14,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-
     try {
       await svc.sendFiles(selectedFiles, targets);
     } catch (e) {
@@ -250,9 +333,101 @@ class _HomeScreenState extends State<HomeScreen> {
           SnackBar(content: Text('Failed to send files: $e')),
         );
       }
-    } finally {
+    }
+  }
+
+  Future<void> _pickFolderAndSend(TransferService svc,
+      {List<PeerInfo>? overrideTargets}) async {
+    final targets = overrideTargets ?? _connectedTargets(svc);
+    if (targets.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+              'No connected devices available. Tap a device to connect first.'),
+        ),
+      );
+      return;
+    }
+
+    final dirPath = await FilePicker.platform.getDirectoryPath();
+    if (dirPath == null || dirPath.isEmpty || !mounted) return;
+
+    await _sendDroppedPaths(svc, [dirPath], targets);
+  }
+
+  Future<void> _sendDroppedPaths(
+    TransferService svc,
+    List<String> paths,
+    List<PeerInfo> targets,
+  ) async {
+    if (targets.isEmpty) {
       if (mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+                'Connect to a device first, then drop files or folders to send.'),
+          ),
+        );
+      }
+      return;
+    }
+    try {
+      final count = await svc.sendPaths(paths, targets);
+      if (!mounted) return;
+      if (count == 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No files found in selection')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to send: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _showSendTextDialog(
+      TransferService svc, List<PeerInfo> targets) async {
+    if (targets.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+              'No connected devices available. Tap a device to connect first.'),
+        ),
+      );
+      return;
+    }
+
+    final targetLabel = targets.length == 1
+        ? targets.first.deviceName
+        : '${targets.length} connected devices';
+
+    final textToSend = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SendTextDialog(targetLabel: targetLabel),
+    );
+
+    if (textToSend == null || textToSend.isEmpty || !mounted) return;
+    try {
+      final ok = await svc.sendTextSnippet(textToSend, targets);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              ok
+                  ? 'Text sent to $targetLabel'
+                  : 'Failed to deliver text to $targetLabel',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to send text: $e')),
+        );
       }
     }
   }
@@ -271,13 +446,27 @@ class _HomeScreenState extends State<HomeScreen> {
     return svc.peerConnectionStatus[deviceId] ?? PeerConnectionState.idle;
   }
 
-  Future<bool> _showIncomingPairRequestDialog(PeerInfo from) async {
+  Future<bool> _showIncomingPairRequestDialog(PeerInfo from) {
+    final completer = Completer<bool>();
+    _pairDialogQueue = _pairDialogQueue.then((_) async {
+      final res = await _presentIncomingPairRequestDialog(from);
+      if (!completer.isCompleted) completer.complete(res);
+    }).catchError((_) {
+      if (!completer.isCompleted) completer.complete(false);
+    });
+    return completer.future;
+  }
+
+  Future<bool> _presentIncomingPairRequestDialog(PeerInfo from) async {
+    if (_cancelledPairIds.remove(from.deviceId) || !mounted) {
+      return false;
+    }
     _activePairRequesterId = from.deviceId;
     final result = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) {
-        _activePairDialogContext = ctx;
+        _activePairDialogRoute = ModalRoute.of(ctx);
         return AlertDialog(
           shape:
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
@@ -337,8 +526,10 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       },
     );
-    _activePairRequesterId = null;
-    _activePairDialogContext = null;
+    if (_activePairRequesterId == from.deviceId) {
+      _activePairRequesterId = null;
+      _activePairDialogRoute = null;
+    }
     return result ?? false;
   }
 
@@ -348,45 +539,152 @@ class _HomeScreenState extends State<HomeScreen> {
         svc.peerConnectionStatus[peer.deviceId] ?? PeerConnectionState.idle;
 
     if (state == PeerConnectionState.connected) {
-      showDialog(
+      showModalBottomSheet<void>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          title: const Text(
-            'Disconnect device?',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: AppTheme.cardTextPrimary,
-            ),
-          ),
-          content: Text(
-            'Do you want to disconnect from ${peer.deviceName}?',
-            style: const TextStyle(
-              color: AppTheme.textSecondary,
-              fontSize: 13,
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.danger,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8)),
+        backgroundColor: AppTheme.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        ),
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final isTrusted = svc.isPeerAutoAccepted(peer.deviceId);
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 480),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 36,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: AppTheme.border,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: AppTheme.success.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Icon(
+                              peer.platform == DevicePlatform.windows
+                                  ? Icons.desktop_windows_rounded
+                                  : peer.platform == DevicePlatform.android
+                                      ? Icons.phone_android_rounded
+                                      : Icons.devices_other_rounded,
+                              color: AppTheme.success,
+                              size: 20,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  peer.deviceName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 15.5,
+                                    color: AppTheme.textPrimary,
+                                  ),
+                                ),
+                                Text(
+                                  '${peer.ip} · Paired',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: AppTheme.textMuted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      const Divider(),
+                      ListTile(
+                        leading: const Icon(Icons.upload_file_rounded,
+                            color: AppTheme.accentLight),
+                        title: const Text('Send Files'),
+                        subtitle: const Text('Pick one or more files'),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _pickAndSend(svc, overrideTargets: [peer]);
+                        },
+                      ),
+                      ListTile(
+                        leading: const Icon(Icons.drive_folder_upload_rounded,
+                            color: AppTheme.accentLight),
+                        title: const Text('Send Folder'),
+                        subtitle: const Text(
+                            'Preserve subfolders in a single batch'),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _pickFolderAndSend(svc, overrideTargets: [peer]);
+                        },
+                      ),
+                      ListTile(
+                        leading: const Icon(Icons.content_paste_go_rounded,
+                            color: AppTheme.accentLight),
+                        title: const Text('Send Text / Clipboard'),
+                        subtitle: const Text('Share a URL, note, or copied text'),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _showSendTextDialog(svc, [peer]);
+                        },
+                      ),
+                      SwitchListTile(
+                        secondary: Icon(
+                          Icons.verified_user_outlined,
+                          color: isTrusted
+                              ? AppTheme.accentLight
+                              : AppTheme.textSecondary,
+                        ),
+                        title: const Text('Auto-accept incoming files'),
+                        subtitle: Text(
+                          'Skip prompt when ${peer.deviceName} sends files',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        value: isTrusted,
+                        activeThumbColor: AppTheme.accent,
+                        onChanged: (enabled) {
+                          svc.setPeerAutoAccept(peer.deviceId, enabled);
+                          setSheetState(() {});
+                        },
+                      ),
+                      const Divider(),
+                      ListTile(
+                        leading: const Icon(Icons.link_off_rounded,
+                            color: AppTheme.danger),
+                        title: const Text(
+                          'Disconnect',
+                          style: TextStyle(color: AppTheme.danger),
+                        ),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          svc.disconnectPeer(peer.deviceId);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              onPressed: () {
-                Navigator.pop(ctx);
-                svc.disconnectPeer(peer.deviceId);
-              },
-              child: const Text('Disconnect'),
-            ),
-          ],
+            );
+          },
         ),
       );
     } else if (state == PeerConnectionState.connecting) {
@@ -449,6 +747,33 @@ class _HomeScreenState extends State<HomeScreen> {
     return Consumer<TransferService>(
       builder: (context, svc, _) {
         if (!svc.isReady) {
+          if (svc.initError != null) {
+            return Scaffold(
+              body: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.error_outline_rounded,
+                          color: AppTheme.danger, size: 40),
+                      const SizedBox(height: 12),
+                      Text(
+                        'Failed to start SwarmDrop: ${svc.initError}',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: AppTheme.textSecondary),
+                      ),
+                      const SizedBox(height: 16),
+                      ElevatedButton(
+                        onPressed: svc.initialize,
+                        child: const Text('Retry'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }
           return const Scaffold(
             body: Center(child: CircularProgressIndicator()),
           );
@@ -477,38 +802,45 @@ class _HomeScreenState extends State<HomeScreen> {
               Padding(
                 padding: const EdgeInsets.only(right: 16),
                 child: Center(
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: AppTheme.surfaceAlt,
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(
-                        color: AppTheme.border,
-                        width: 1,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 180),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: AppTheme.surfaceAlt,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: AppTheme.border,
+                          width: 1,
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: const BoxDecoration(
-                            color: AppTheme.success,
-                            shape: BoxShape.circle,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: const BoxDecoration(
+                              color: AppTheme.success,
+                              shape: BoxShape.circle,
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          svc.deviceName,
-                          style: const TextStyle(
-                            color: AppTheme.textPrimary,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              svc.deviceName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: AppTheme.textPrimary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -518,237 +850,553 @@ class _HomeScreenState extends State<HomeScreen> {
           floatingActionButton: AnimatedOpacity(
             opacity: canSend ? 1.0 : 0.5,
             duration: const Duration(milliseconds: 180),
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(12),
-                boxShadow: canSend
-                    ? [
-                        BoxShadow(
-                          color: AppTheme.accent.withValues(alpha: 0.25),
-                          blurRadius: 10,
-                          offset: const Offset(0, 3),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Tooltip(
+                  message: 'Send text or clipboard',
+                  child: Material(
+                    color: AppTheme.surfaceAlt,
+                    borderRadius: BorderRadius.circular(12),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: canSend
+                          ? () => _showSendTextDialog(
+                              svc, _connectedTargets(svc))
+                          : null,
+                      child: Container(
+                        width: 46,
+                        height: 46,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: AppTheme.border),
                         ),
-                      ]
-                    : null,
-              ),
-              child: FloatingActionButton.extended(
-                onPressed: canSend ? () => _pickAndSend(svc) : null,
-                backgroundColor:
-                    canSend ? AppTheme.accent : AppTheme.surfaceAlt,
-                elevation: 0,
-                highlightElevation: 0,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  side: BorderSide(
-                    color: canSend
-                        ? AppTheme.accentLight.withValues(alpha: 0.3)
-                        : AppTheme.border,
-                    width: 1.0,
+                        child: Icon(
+                          Icons.content_paste_go_rounded,
+                          color: canSend
+                              ? AppTheme.accentLight
+                              : AppTheme.textMuted,
+                          size: 19,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-                icon: Icon(
-                  Icons.arrow_upward_rounded,
-                  color: canSend ? Colors.white : AppTheme.textMuted,
-                  size: 18,
-                ),
-                label: Text(
-                  canSend ? 'Send files' : 'Select device to send',
-                  style: TextStyle(
-                    color: canSend ? Colors.white : AppTheme.textMuted,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 13.5,
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: 'Send folder',
+                  child: Material(
+                    color: AppTheme.surfaceAlt,
+                    borderRadius: BorderRadius.circular(12),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: canSend ? () => _pickFolderAndSend(svc) : null,
+                      child: Container(
+                        width: 46,
+                        height: 46,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: AppTheme.border),
+                        ),
+                        child: Icon(
+                          Icons.drive_folder_upload_rounded,
+                          color: canSend
+                              ? AppTheme.accentLight
+                              : AppTheme.textMuted,
+                          size: 20,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-              ),
+                const SizedBox(width: 8),
+                Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    boxShadow: canSend
+                        ? [
+                            BoxShadow(
+                              color: AppTheme.accent.withValues(alpha: 0.25),
+                              blurRadius: 10,
+                              offset: const Offset(0, 3),
+                            ),
+                          ]
+                        : null,
+                  ),
+                  child: FloatingActionButton.extended(
+                    onPressed: canSend ? () => _pickAndSend(svc) : null,
+                    backgroundColor:
+                        canSend ? AppTheme.accent : AppTheme.surfaceAlt,
+                    elevation: 0,
+                    highlightElevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      side: BorderSide(
+                        color: canSend
+                            ? AppTheme.accentLight.withValues(alpha: 0.3)
+                            : AppTheme.border,
+                        width: 1.0,
+                      ),
+                    ),
+                    icon: Icon(
+                      Icons.arrow_upward_rounded,
+                      color: canSend ? Colors.white : AppTheme.textMuted,
+                      size: 18,
+                    ),
+                    label: Text(
+                      canSend ? 'Send files' : 'Select device',
+                      style: TextStyle(
+                        color: canSend ? Colors.white : AppTheme.textMuted,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
-          body: Stack(
-            children: [
-              // Clean ambient backdrop
-              const Positioned.fill(
-                child: CobaltWavesBackground(),
-              ),
-              // Main content list
-              Positioned.fill(
-                child: ListView(
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    MediaQuery.of(context).padding.top + kToolbarHeight + 8,
-                    16,
-                    100,
-                  ),
-                  children: [
-                    // Nearby devices section
-                    _SectionHeader(
-                      title: 'NEARBY DEVICES',
-                      trailing: svc.peers.isEmpty
-                          ? null
-                          : Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 7, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: AppTheme.surfaceAlt,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                    color: AppTheme.border, width: 1.0),
-                              ),
-                              child: Text(
-                                '${svc.peers.length}',
-                                style: const TextStyle(
-                                  color: AppTheme.textSecondary,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
+          body: _wrapDesktopDrop(
+            svc: svc,
+            canSend: canSend,
+            child: Stack(
+              children: [
+                // Clean ambient backdrop
+                const Positioned.fill(
+                  child: CobaltWavesBackground(),
+                ),
+                // Main content list
+                Positioned.fill(
+                  child: ListView(
+                    padding: EdgeInsets.fromLTRB(
+                      16,
+                      MediaQuery.of(context).padding.top + kToolbarHeight + 8,
+                      16,
+                      100,
+                    ),
+                    children: [
+                      // Nearby devices section
+                      _SectionHeader(
+                        title: 'NEARBY DEVICES',
+                        trailing: svc.peers.isEmpty
+                            ? null
+                            : Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: AppTheme.surfaceAlt,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                      color: AppTheme.border, width: 1.0),
+                                ),
+                                child: Text(
+                                  '${svc.peers.length}',
+                                  style: const TextStyle(
+                                    color: AppTheme.textSecondary,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
+                      ),
+                      const SizedBox(height: 8),
+                      if (svc.peers.isEmpty)
+                        const _EmptyPeersHint()
+                      else
+                        ...svc.peers.map((p) {
+                          final peerState = _peerState(svc, p.deviceId);
+                          final tileKey = _peerTileKeys.putIfAbsent(
+                            p.deviceId,
+                            GlobalKey.new,
+                          );
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: PeerTile(
+                              key: tileKey,
+                              peer: p,
+                              selected: false,
+                              connectionState: peerState,
+                              autoAccept: svc.isPeerAutoAccepted(p.deviceId),
+                              dropHovered: _hoveredDropPeerId == p.deviceId,
+                              onTap: () => _onSendPeerTap(svc, p),
                             ),
-                    ),
-                    const SizedBox(height: 8),
-                    if (svc.peers.isEmpty)
-                      const _EmptyPeersHint()
-                    else
-                      ...svc.peers.map(
-                        (p) => Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: PeerTile(
-                            peer: p,
-                            selected: false,
-                            connectionState: _peerState(svc, p.deviceId),
-                            onTap: () => _onSendPeerTap(svc, p),
+                          );
+                        }),
+                      if (_isDesktop) ...[
+                        const SizedBox(height: 6),
+                        _DesktopDropHintBanner(
+                          canSend: canSend,
+                          isDragging: _draggingWindow,
+                        ),
+                      ],
+
+                      // ── Recent Text / Link Snippets ──────────────────────────
+                      ValueListenableBuilder<List<TextSnippetItem>>(
+                        valueListenable: svc.snippetNotifier,
+                        builder: (context, clips, _) {
+                          if (clips.isEmpty) return const SizedBox.shrink();
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const SizedBox(height: 22),
+                              _SectionHeader(
+                                title: 'RECENT CLIPS',
+                                icon: Icons.content_paste_rounded,
+                                iconColor: AppTheme.accentLight,
+                                trailing: TextButton(
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 2),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  onPressed: svc.clearSnippets,
+                                  child: const Text(
+                                    'Clear',
+                                    style: TextStyle(fontSize: 11.5),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              ...clips.take(5).map((clip) => _SnippetCard(
+                                    clip: clip,
+                                    onCopy: () {
+                                      Clipboard.setData(
+                                          ClipboardData(text: clip.text));
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(
+                                        const SnackBar(
+                                            content:
+                                                Text('Copied to clipboard')),
+                                      );
+                                    },
+                                    onDismiss: () => svc.removeSnippet(clip.id),
+                                  )),
+                            ],
+                          );
+                        },
+                      ),
+
+                      // ── Transfer sections (Sending & Receiving) ──────────────
+                      ValueListenableBuilder<List<TransferSession>>(
+                        valueListenable: svc.sessionNotifier,
+                        builder: (context, allSessions, _) {
+                          final sending = allSessions
+                              .where((s) =>
+                                  s.direction == TransferDirection.sending &&
+                                  s.status != TransferStatus.completed &&
+                                  s.status != TransferStatus.cancelled)
+                              .toList();
+                          final receiving = allSessions
+                              .where((s) =>
+                                  s.direction == TransferDirection.receiving &&
+                                  s.status != TransferStatus.completed &&
+                                  s.status != TransferStatus.cancelled)
+                              .toList();
+                          final finished = allSessions
+                              .where(
+                                  (s) => s.status == TransferStatus.completed)
+                              .toList();
+
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              // ── Sending (Outgoing) Section ──
+                              if (sending.isNotEmpty) ...[
+                                const SizedBox(height: 24),
+                                _SectionHeader(
+                                  title: 'SENDING',
+                                  icon: Icons.arrow_upward_rounded,
+                                  iconColor: AppTheme.accent,
+                                  trailing: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 7, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: AppTheme.accent
+                                          .withValues(alpha: 0.15),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Text(
+                                      '${sending.length}',
+                                      style: const TextStyle(
+                                        color: AppTheme.accentLight,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                ..._buildSessionWidgets(
+                                    svc, sending, TransferDirection.sending),
+                              ],
+
+                              // ── Receiving (Incoming) Section ──
+                              if (receiving.isNotEmpty) ...[
+                                const SizedBox(height: 24),
+                                _SectionHeader(
+                                  title: 'RECEIVING',
+                                  icon: Icons.arrow_downward_rounded,
+                                  iconColor: AppTheme.accentLight,
+                                  trailing: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 7, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: AppTheme.accentLight
+                                          .withValues(alpha: 0.15),
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Text(
+                                      '${receiving.length}',
+                                      style: const TextStyle(
+                                        color: AppTheme.accentLight,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                ..._buildSessionWidgets(
+                                    svc, receiving, TransferDirection.receiving),
+                              ],
+
+                              // ── Completed Transfers ──
+                              if (finished.isNotEmpty) ...[
+                                const SizedBox(height: 24),
+                                _SectionHeader(
+                                  title: 'COMPLETED',
+                                  icon: Icons.check_circle_outline_rounded,
+                                  iconColor: AppTheme.success,
+                                  trailing: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 7, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: AppTheme.surfaceAlt,
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                          color: AppTheme.border, width: 1.0),
+                                    ),
+                                    child: Text(
+                                      '${finished.length}',
+                                      style: const TextStyle(
+                                        color: AppTheme.textSecondary,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                ...finished.map((s) => TransferProgressCard(
+                                      key: ValueKey(s.manifest.transferId),
+                                      session: s,
+                                    )),
+                              ],
+                            ],
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                if (_draggingWindow && _hoveredDropPeerId == null)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: Container(
+                        margin: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: AppTheme.accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: canSend
+                                ? AppTheme.accentLight
+                                : AppTheme.warning,
+                            width: 2,
+                          ),
+                        ),
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 20, vertical: 14),
+                            decoration: BoxDecoration(
+                              color: AppTheme.surface.withValues(alpha: 0.95),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: AppTheme.border),
+                            ),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.drive_folder_upload_rounded,
+                                  size: 32,
+                                  color: canSend
+                                      ? AppTheme.accentLight
+                                      : AppTheme.warning,
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  canSend
+                                      ? 'Drop files or folders to send'
+                                      : 'Connect to a device first to send',
+                                  style: const TextStyle(
+                                    color: AppTheme.textPrimary,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
-
-                    // ── Transfer sections (Sending & Receiving) ────────────────────
-                    ValueListenableBuilder<List<TransferSession>>(
-                      valueListenable: svc.sessionNotifier,
-                      builder: (context, allSessions, _) {
-                        final sending = allSessions
-                            .where((s) =>
-                                s.direction == TransferDirection.sending &&
-                                s.status != TransferStatus.completed &&
-                                s.status != TransferStatus.cancelled)
-                            .toList();
-                        final receiving = allSessions
-                            .where((s) =>
-                                s.direction == TransferDirection.receiving &&
-                                s.status != TransferStatus.completed &&
-                                s.status != TransferStatus.cancelled)
-                            .toList();
-                        final finished = allSessions
-                            .where((s) => s.status == TransferStatus.completed)
-                            .toList();
-
-                        return Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // ── Sending (Outgoing) Section ──
-                            if (sending.isNotEmpty) ...[
-                              const SizedBox(height: 24),
-                              _SectionHeader(
-                                title: 'SENDING',
-                                icon: Icons.arrow_upward_rounded,
-                                iconColor: AppTheme.accent,
-                                trailing: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 7, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color:
-                                        AppTheme.accent.withValues(alpha: 0.15),
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: Text(
-                                    '${sending.length}',
-                                    style: const TextStyle(
-                                      color: AppTheme.accentLight,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              ...sending.map((s) => TransferProgressCard(
-                                    key: ValueKey(s.manifest.transferId),
-                                    session: s,
-                                  )),
-                            ],
-
-                            // ── Receiving (Incoming) Section ──
-                            if (receiving.isNotEmpty) ...[
-                              const SizedBox(height: 24),
-                              _SectionHeader(
-                                title: 'RECEIVING',
-                                icon: Icons.arrow_downward_rounded,
-                                iconColor: AppTheme.accentLight,
-                                trailing: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 7, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: AppTheme.accentLight
-                                        .withValues(alpha: 0.15),
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: Text(
-                                    '${receiving.length}',
-                                    style: const TextStyle(
-                                      color: AppTheme.accentLight,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              ...receiving.map((s) => TransferProgressCard(
-                                    key: ValueKey(s.manifest.transferId),
-                                    session: s,
-                                  )),
-                            ],
-
-                            // ── Completed Transfers ──
-                            if (finished.isNotEmpty) ...[
-                              const SizedBox(height: 24),
-                              _SectionHeader(
-                                title: 'COMPLETED',
-                                icon: Icons.check_circle_outline_rounded,
-                                iconColor: AppTheme.success,
-                                trailing: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 7, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: AppTheme.surfaceAlt,
-                                    borderRadius: BorderRadius.circular(10),
-                                    border: Border.all(
-                                        color: AppTheme.border, width: 1.0),
-                                  ),
-                                  child: Text(
-                                    '${finished.length}',
-                                    style: const TextStyle(
-                                      color: AppTheme.textSecondary,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              ...finished.map((s) => TransferProgressCard(
-                                    key: ValueKey(s.manifest.transferId),
-                                    session: s,
-                                  )),
-                            ],
-                          ],
-                        );
-                      },
                     ),
-                  ],
-                ),
-              ),
-            ],
+                  ),
+              ],
+            ),
           ),
         );
       },
     );
+  }
+
+  PeerInfo? _peerAtGlobalPosition(Offset globalPos, List<PeerInfo> peers) {
+    for (final peer in peers) {
+      final ctx = _peerTileKeys[peer.deviceId]?.currentContext;
+      final box = ctx?.findRenderObject() as RenderBox?;
+      if (box != null && box.attached) {
+        final local = box.globalToLocal(globalPos);
+        if (box.paintBounds.contains(local)) {
+          return peer;
+        }
+      }
+    }
+    return null;
+  }
+
+  Widget _wrapDesktopDrop({
+    required TransferService svc,
+    required bool canSend,
+    required Widget child,
+  }) {
+    if (!_isDesktop) return child;
+    return DropTarget(
+      onDragEntered: (details) {
+        final peer = _peerAtGlobalPosition(details.globalPosition, svc.peers);
+        final nextPeerId = (peer != null &&
+                _peerState(svc, peer.deviceId) == PeerConnectionState.connected)
+            ? peer.deviceId
+            : null;
+        setState(() {
+          _draggingWindow = true;
+          _hoveredDropPeerId = nextPeerId;
+        });
+      },
+      onDragUpdated: (details) {
+        final peer = _peerAtGlobalPosition(details.globalPosition, svc.peers);
+        final nextPeerId = (peer != null &&
+                _peerState(svc, peer.deviceId) == PeerConnectionState.connected)
+            ? peer.deviceId
+            : null;
+        if (nextPeerId != _hoveredDropPeerId || !_draggingWindow) {
+          setState(() {
+            _draggingWindow = true;
+            _hoveredDropPeerId = nextPeerId;
+          });
+        }
+      },
+      onDragExited: (_) => setState(() {
+        _draggingWindow = false;
+        _hoveredDropPeerId = null;
+      }),
+      onDragDone: (details) async {
+        final droppedPeer =
+            _peerAtGlobalPosition(details.globalPosition, svc.peers);
+        setState(() {
+          _draggingWindow = false;
+          _hoveredDropPeerId = null;
+        });
+        final paths = details.files
+            .map((f) => f.path)
+            .where((path) => path.isNotEmpty)
+            .toList();
+        if (paths.isEmpty) return;
+
+        if (droppedPeer != null) {
+          if (_peerState(svc, droppedPeer.deviceId) !=
+              PeerConnectionState.connected) {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                      'Connect to ${droppedPeer.deviceName} first to drop files here.'),
+                ),
+              );
+            }
+            return;
+          }
+          await _sendDroppedPaths(svc, paths, [droppedPeer]);
+          return;
+        }
+
+        await _sendDroppedPaths(svc, paths, _connectedTargets(svc));
+      },
+      child: child,
+    );
+  }
+
+  List<Widget> _buildSessionWidgets(
+    TransferService svc,
+    List<TransferSession> list,
+    TransferDirection direction,
+  ) {
+    final byBatch = <String, List<TransferSession>>{};
+    for (final s in list) {
+      final bId = s.manifest.batchId;
+      if (bId != null && bId.isNotEmpty) {
+        byBatch.putIfAbsent(bId, () => []).add(s);
+      }
+    }
+
+    final renderedBatches = <String>{};
+    final widgets = <Widget>[];
+    for (final s in list) {
+      final bId = s.manifest.batchId;
+      if (bId != null &&
+          bId.isNotEmpty &&
+          (byBatch[bId]?.length ?? 0) >= 2) {
+        if (!renderedBatches.add(bId)) continue;
+        final batchSessions = byBatch[bId]!;
+        final key = '${direction.name}:$bId';
+        final expanded = _expandedBatches.contains(key) ||
+            batchSessions.length <= 3;
+        widgets.add(_BatchGroupCard(
+          key: ValueKey('batch_$key'),
+          batchId: bId,
+          direction: direction,
+          sessions: batchSessions,
+          expanded: expanded,
+          formatBytes: _formatBytes,
+          onToggleExpand: () => setState(() {
+            if (expanded) {
+              _expandedBatches.remove(key);
+            } else {
+              _expandedBatches.add(key);
+            }
+          }),
+          onPauseAll: () => svc.pauseBatch(bId, direction),
+          onResumeAll: () => svc.resumeBatch(bId, direction),
+          onCancelAll: () => svc.cancelBatch(bId, direction),
+        ));
+      } else {
+        widgets.add(TransferProgressCard(
+          key: ValueKey(s.manifest.transferId),
+          session: s,
+        ));
+      }
+    }
+    return widgets;
   }
 }
 
@@ -902,6 +1550,538 @@ class _AnimatedRadarIcon extends StatelessWidget {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+class _SnippetCard extends StatelessWidget {
+  final TextSnippetItem clip;
+  final VoidCallback onCopy;
+  final VoidCallback onDismiss;
+
+  const _SnippetCard({
+    required this.clip,
+    required this.onCopy,
+    required this.onDismiss,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 32,
+            height: 32,
+            decoration: BoxDecoration(
+              color: AppTheme.accent.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(
+              clip.isUrl ? Icons.link_rounded : Icons.notes_rounded,
+              color: AppTheme.accentLight,
+              size: 17,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        clip.isOutgoing
+                            ? 'Sent clip'
+                            : 'From ${clip.senderName}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: AppTheme.textMuted,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    if (clip.isUrl)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: AppTheme.accent.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: const Text(
+                          'URL',
+                          style: TextStyle(
+                            color: AppTheme.accentLight,
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  clip.text,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppTheme.cardTextPrimary,
+                    fontSize: 13,
+                    height: 1.3,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          InkWell(
+            onTap: onCopy,
+            borderRadius: BorderRadius.circular(6),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              decoration: BoxDecoration(
+                color: AppTheme.accent.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.copy_rounded,
+                      color: AppTheme.accentLight, size: 13),
+                  SizedBox(width: 4),
+                  Text(
+                    'Copy',
+                    style: TextStyle(
+                      color: AppTheme.accentLight,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          InkWell(
+            onTap: onDismiss,
+            borderRadius: BorderRadius.circular(6),
+            child: Container(
+              padding: const EdgeInsets.all(5),
+              decoration: BoxDecoration(
+                color: AppTheme.surfaceAlt,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: const Icon(Icons.close_rounded,
+                  color: AppTheme.textMuted, size: 14),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _BatchGroupCard extends StatelessWidget {
+  final String batchId;
+  final TransferDirection direction;
+  final List<TransferSession> sessions;
+  final bool expanded;
+  final String Function(int bytes) formatBytes;
+  final VoidCallback onToggleExpand;
+  final VoidCallback onPauseAll;
+  final VoidCallback onResumeAll;
+  final VoidCallback onCancelAll;
+
+  const _BatchGroupCard({
+    super.key,
+    required this.batchId,
+    required this.direction,
+    required this.sessions,
+    required this.expanded,
+    required this.formatBytes,
+    required this.onToggleExpand,
+    required this.onPauseAll,
+    required this.onResumeAll,
+    required this.onCancelAll,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    int totalBytes = 0;
+    int transferredBytes = 0;
+    double speedSum = 0;
+    bool anyActive = false;
+    bool anyPaused = false;
+    int activeOrPausedDone = 0;
+
+    for (final s in sessions) {
+      totalBytes += s.manifest.fileSize;
+      transferredBytes += s.bytesTransferred;
+      if (s.status == TransferStatus.transferring ||
+          s.status == TransferStatus.negotiating) {
+        anyActive = true;
+        speedSum += s.bytesPerSecond;
+      } else if (s.status == TransferStatus.paused ||
+          s.status == TransferStatus.failed) {
+        anyPaused = true;
+      } else if (s.status == TransferStatus.completed) {
+        activeOrPausedDone++;
+      }
+    }
+
+    final totalCount = sessions.first.manifest.batchCount ?? sessions.length;
+    final progress = totalBytes > 0 ? (transferredBytes / totalBytes).clamp(0.0, 1.0) : 0.0;
+    final speedLabel = speedSum >= 1024 ? ' · ${formatBytes(speedSum.round())}/s' : '';
+
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 5),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppTheme.accent.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              InkWell(
+                onTap: onToggleExpand,
+                borderRadius: BorderRadius.circular(8),
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    expanded
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    color: AppTheme.accentLight,
+                    size: 20,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Batch ($totalCount files)',
+                      style: const TextStyle(
+                        color: AppTheme.cardTextPrimary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                    Text(
+                      '${formatBytes(transferredBytes)} of ${formatBytes(totalBytes)}$speedLabel'
+                      '${activeOrPausedDone > 0 ? ' · $activeOrPausedDone done' : ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: AppTheme.textMuted,
+                        fontSize: 11.5,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Text(
+                '${(progress * 100).toStringAsFixed(0)}%',
+                style: const TextStyle(
+                  color: AppTheme.accentLight,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (anyActive)
+                InkWell(
+                  onTap: onPauseAll,
+                  borderRadius: BorderRadius.circular(6),
+                  child: Container(
+                    padding: const EdgeInsets.all(5),
+                    decoration: BoxDecoration(
+                      color: AppTheme.surfaceAlt,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: AppTheme.border),
+                    ),
+                    child: const Icon(Icons.pause_rounded,
+                        color: AppTheme.textSecondary, size: 15),
+                  ),
+                )
+              else if (anyPaused)
+                InkWell(
+                  onTap: onResumeAll,
+                  borderRadius: BorderRadius.circular(6),
+                  child: Container(
+                    padding: const EdgeInsets.all(5),
+                    decoration: BoxDecoration(
+                      color: AppTheme.accent.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Icon(Icons.play_arrow_rounded,
+                        color: AppTheme.accentLight, size: 15),
+                  ),
+                ),
+              const SizedBox(width: 6),
+              InkWell(
+                onTap: onCancelAll,
+                borderRadius: BorderRadius.circular(6),
+                child: Container(
+                  padding: const EdgeInsets.all(5),
+                  decoration: BoxDecoration(
+                    color: AppTheme.danger.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: const Icon(Icons.close_rounded,
+                      color: AppTheme.danger, size: 15),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(3),
+            child: LinearProgressIndicator(
+              value: progress,
+              minHeight: 4,
+              valueColor: const AlwaysStoppedAnimation<Color>(AppTheme.accent),
+              backgroundColor: AppTheme.surfaceAlt,
+            ),
+          ),
+          if (expanded) ...[
+            const SizedBox(height: 8),
+            ...sessions.map((s) => TransferProgressCard(
+                  key: ValueKey(s.manifest.transferId),
+                  session: s,
+                )),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class SendTextDialog extends StatefulWidget {
+  final String targetLabel;
+
+  const SendTextDialog({super.key, required this.targetLabel});
+
+  @override
+  State<SendTextDialog> createState() => _SendTextDialogState();
+}
+
+class _SendTextDialogState extends State<SendTextDialog> {
+  final TextEditingController _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final clipText = clip?.text;
+    if (!mounted || clipText == null || clipText.isEmpty) return;
+    _controller.text = clipText;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      title: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: AppTheme.accent.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: const Icon(Icons.content_paste_go_rounded,
+                color: AppTheme.accent, size: 19),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              'Send Text to ${widget.targetLabel}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 15.5,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.cardTextPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 380,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _controller,
+              maxLines: 5,
+              minLines: 3,
+              autofocus: true,
+              style: const TextStyle(
+                color: AppTheme.textPrimary,
+                fontSize: 13.5,
+              ),
+              decoration: InputDecoration(
+                hintText: 'Type or paste a link, note, or snippet…',
+                hintStyle: const TextStyle(color: AppTheme.textMuted),
+                filled: true,
+                fillColor: AppTheme.surfaceAlt,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: const BorderSide(color: AppTheme.border),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: const BorderSide(color: AppTheme.border),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  borderSide: const BorderSide(color: AppTheme.accent),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: _pasteFromClipboard,
+                icon: const Icon(Icons.content_paste_rounded, size: 15),
+                label: const Text('Paste from clipboard'),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () {
+            FocusScope.of(context).unfocus();
+            Navigator.pop(context);
+          },
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton(
+          onPressed: () {
+            final text = _controller.text.trim();
+            if (text.isEmpty) return;
+            FocusScope.of(context).unfocus();
+            Navigator.pop(context, text);
+          },
+          child: const Text('Send Text'),
+        ),
+      ],
+    );
+  }
+}
+
+class _DesktopDropHintBanner extends StatelessWidget {
+  final bool canSend;
+  final bool isDragging;
+
+  const _DesktopDropHintBanner({
+    required this.canSend,
+    required this.isDragging,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final borderColor = isDragging
+        ? AppTheme.accentLight
+        : (canSend
+            ? AppTheme.accent.withValues(alpha: 0.3)
+            : AppTheme.border);
+    final bgColor = isDragging
+        ? AppTheme.accent.withValues(alpha: 0.1)
+        : (canSend
+            ? AppTheme.accent.withValues(alpha: 0.04)
+            : AppTheme.surface.withValues(alpha: 0.7));
+    final iconColor = isDragging || canSend
+        ? AppTheme.accentLight
+        : AppTheme.textMuted;
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 160),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: borderColor),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
+              color: iconColor.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(
+              Icons.drive_folder_upload_rounded,
+              color: iconColor,
+              size: 16,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  canSend
+                      ? 'Drag & drop files or folders to send'
+                      : 'Drag & drop supported on Windows',
+                  style: TextStyle(
+                    color: canSend
+                        ? AppTheme.textPrimary
+                        : AppTheme.textSecondary,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  canSend
+                      ? 'Drop onto a paired device tile or anywhere in this window.'
+                      : 'Pair with a device above, then drop files or folders right into this window.',
+                  style: const TextStyle(
+                    color: AppTheme.textMuted,
+                    fontSize: 11.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

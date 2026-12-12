@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:isolate';
 import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../models/chunk_info.dart';
@@ -11,8 +12,10 @@ const _uuid = Uuid();
 int getAdaptiveChunkSize(int fileSize) {
   if (fileSize < 20 * 1024 * 1024) {
     return 512 * 1024; // 512 KB for < 20 MB
+  } else if (fileSize < 100 * 1024 * 1024) {
+    return 1024 * 1024; // 1 MB for 20 MB - 100 MB
   } else {
-    return 1024 * 1024; // 1 MB for >= 20 MB
+    return 2 * 1024 * 1024; // 2 MB for >= 100 MB (optimal for Wi-Fi duplex interleaving)
   }
 }
 
@@ -76,9 +79,10 @@ class FileChunker {
       await raf?.close();
     }
 
+    final baseName = p.basename(file.path);
     return FileManifest(
       transferId: transferId,
-      fileName: file.uri.pathSegments.last,
+      fileName: baseName.isNotEmpty ? baseName : file.uri.pathSegments.last,
       fileSize: fileSize,
       chunkSize: chunkSize,
       fileSha256: '',
@@ -104,6 +108,9 @@ class FileChunker {
     if (bytes.length != chunk.length) return false;
     if (chunk.sha256.isEmpty) return true;
     final expectedHash = chunk.sha256;
+    if (bytes.length <= 1024 * 1024) {
+      return sha256.convert(bytes).toString() == expectedHash;
+    }
     return Isolate.run(() => sha256.convert(bytes).toString() == expectedHash);
   }
 }

@@ -44,6 +44,8 @@ abstract class MsgType {
   static const String pairResponse = 'PAIR_RESPONSE';
   static const String cancelPairRequest = 'CANCEL_PAIR_REQUEST';
   static const String disconnect = 'DISCONNECT';
+  static const String turnYield = 'TURN_YIELD';
+  static const String textSnippet = 'TEXT_SNIPPET';
 }
 
 class Frame {
@@ -94,15 +96,28 @@ class ChunkPayload {
 }
 
 ChunkPayload decodeChunkFrame(Uint8List payload) {
+  if (payload.length < 8) {
+    throw ProtocolException(
+        'Chunk frame too short: ${payload.length} bytes');
+  }
   final bd = ByteData.sublistView(payload);
   final idLen = bd.getUint32(0, Endian.big);
-  final id = utf8.decode(Uint8List.sublistView(payload, 4, 4 + idLen));
+  if (idLen > payload.length - 8) {
+    throw ProtocolException(
+        'Invalid transferId length $idLen in ${payload.length}-byte chunk frame');
+  }
+  final String id;
+  try {
+    id = utf8.decode(Uint8List.sublistView(payload, 4, 4 + idLen));
+  } catch (e) {
+    throw ProtocolException('Invalid UTF-8 transferId: $e');
+  }
   final idx = bd.getUint32(4 + idLen, Endian.big);
   final bytes = Uint8List.sublistView(payload, 4 + idLen + 4);
   return ChunkPayload(id, idx, bytes);
 }
 
-const int kMaxFrameSize = 10 * 1024 * 1024; // 10 MB safety limit
+const int kMaxFrameSize = 16 * 1024 * 1024; // 16 MB safety limit
 
 class ProtocolException implements Exception {
   final String message;
@@ -116,7 +131,7 @@ class ProtocolException implements Exception {
 /// intermediate byte array allocations and garbage collection spikes when receiving
 /// large files.
 class FrameReader {
-  Uint8List _buf = Uint8List(128 * 1024);
+  Uint8List _buf = Uint8List(8 * 1024 * 1024);
   int _writeOffset = 0;
   int _readOffset = 0;
   final _controller = StreamController<Frame>();
@@ -124,7 +139,7 @@ class FrameReader {
   Stream<Frame> get frames => _controller.stream;
 
   void addData(List<int> data) {
-    if (data.isEmpty) return;
+    if (data.isEmpty || _controller.isClosed) return;
 
     // Compact if needed or grow buffer
     final needed = _writeOffset + data.length;
@@ -143,7 +158,9 @@ class FrameReader {
           newCap *= 2;
         }
         final newBuf = Uint8List(newCap);
-        newBuf.setRange(0, _writeOffset, _buf);
+        if (_writeOffset > 0) {
+          newBuf.setRange(0, _writeOffset, _buf);
+        }
         _buf = newBuf;
       }
     }
@@ -154,12 +171,14 @@ class FrameReader {
   }
 
   void _drain() {
-    while (_writeOffset - _readOffset >= 4) {
+    while (!_controller.isClosed && _writeOffset - _readOffset >= 4) {
       final len = ByteData.sublistView(_buf, _readOffset, _readOffset + 4)
           .getUint32(0, Endian.big);
       if (len <= 0 || len > kMaxFrameSize) {
-        _controller.addError(ProtocolException('Invalid frame length: $len'));
-        close();
+        if (!_controller.isClosed) {
+          _controller.addError(ProtocolException('Invalid frame length: $len'));
+          close();
+        }
         return;
       }
       if (_writeOffset - _readOffset < 4 + len) {
@@ -167,24 +186,29 @@ class FrameReader {
       }
 
       final type = _buf[_readOffset + 4];
-      final payload = Uint8List.fromList(
-        Uint8List.sublistView(_buf, _readOffset + 5, _readOffset + 4 + len),
+      final rawSlice = Uint8List.sublistView(
+        _buf, _readOffset + 5, _readOffset + 4 + len,
       );
-      _controller.add(Frame(type, payload));
+      final payload = type == FrameType.chunk
+          ? Uint8List.fromList(rawSlice) // copy: chunk handler is async
+          : rawSlice; // zero-copy: JSON handler is small and fast
+      if (!_controller.isClosed) {
+        _controller.add(Frame(type, payload));
+      }
 
       _readOffset += 4 + len;
     }
 
-    if (_readOffset > 0 &&
-        (_readOffset >= _writeOffset || _readOffset > 256 * 1024)) {
-      final unread = _writeOffset - _readOffset;
-      if (unread > 0) {
-        _buf.setRange(0, unread, _buf, _readOffset);
-      }
-      _writeOffset = unread;
+    // Zero-cost offset reset when entire buffer has been consumed
+    if (_readOffset >= _writeOffset) {
       _readOffset = 0;
+      _writeOffset = 0;
     }
   }
 
-  void close() => _controller.close();
+  void close() {
+    if (!_controller.isClosed) {
+      _controller.close();
+    }
+  }
 }

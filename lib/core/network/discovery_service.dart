@@ -24,6 +24,8 @@ class DiscoveryService {
   RawDatagramSocket? _socket;
   Timer? _announceTimer;
   Timer? _pruneTimer;
+  bool _stopped = false;
+  Future<void>? _bindingFuture;
 
   final Map<String, PeerInfo> _peers = {};
   final _peersController = StreamController<List<PeerInfo>>.broadcast();
@@ -47,10 +49,12 @@ class DiscoveryService {
   List<PeerInfo> get peers => _peers.values.toList(growable: false);
 
   Future<void> start() async {
+    _stopped = false;
     // Cancel any existing timers to prevent duplicates on repeated calls.
     _announceTimer?.cancel();
     _pruneTimer?.cancel();
     await _bindSocket();
+    if (_stopped) return;
     _announceTimer = Timer.periodic(announceInterval, (_) => _announce());
     _pruneTimer =
         Timer.periodic(const Duration(seconds: 1), (_) => _pruneStale());
@@ -61,44 +65,60 @@ class DiscoveryService {
   /// Re-binds the UDP socket and re-announces without touching the periodic timers.
   /// Also immediately re-emits the current peer list so the UI updates at once.
   Future<void> rebind() async {
+    if (_stopped) return;
     await _bindSocket();
+    if (_stopped) return;
     await _announce();
     _emit(force: true); // push current peers back to UI immediately
   }
 
-  Future<void> _bindSocket() async {
-    // Close old socket first. The old socket's onDone fires, but we set
-    // _socket to null first so any recursive _bindSocket() call from onDone
-    // is a no-op (the new socket will already be in place).
+  Future<void> _bindSocket() {
+    if (_stopped) return Future.value();
+    final inflight = _bindingFuture;
+    if (inflight != null) return inflight;
+    final future = _bindSocketImpl().whenComplete(() {
+      _bindingFuture = null;
+    });
+    _bindingFuture = future;
+    return future;
+  }
+
+  Future<void> _bindSocketImpl() async {
+    if (_stopped) return;
     final old = _socket;
     _socket = null;
     try {
       old?.close();
     } catch (_) {}
     try {
-      _socket = await RawDatagramSocket.bind(
+      final s = await RawDatagramSocket.bind(
         InternetAddress.anyIPv4,
         discoveryPort,
         reuseAddress: true,
         reusePort: false,
       );
-      _socket!.broadcastEnabled = true;
+      if (_stopped) {
+        s.close();
+        return;
+      }
+      s.broadcastEnabled = true;
 
-      _socket!.listen(
+      s.listen(
         (event) {
           if (event != RawSocketEvent.read) return;
-          final dg = _socket!.receive();
+          final dg = s.receive();
           if (dg == null) return;
           _handleDatagram(dg);
         },
         onError: (_) {
-          if (_socket != null) _bindSocket();
+          if (!_stopped && _socket == s) _bindSocket();
         },
         onDone: () {
-          if (_socket != null) _bindSocket();
+          if (!_stopped && _socket == s) _bindSocket();
         },
         cancelOnError: false,
       );
+      _socket = s;
     } catch (_) {}
   }
 
@@ -157,10 +177,23 @@ class DiscoveryService {
   }
 
   void addKnownPeer(PeerInfo peer) {
-    final isNew = !_peers.containsKey(peer.deviceId);
-    peer.lastSeen = DateTime.now();
-    _peers[peer.deviceId] = peer;
-    _recentPeerIps[peer.ip] = DateTime.now();
+    final existing = _peers[peer.deviceId];
+    final isNew = existing == null;
+    final validPort = (peer.tcpPort > 0 && peer.tcpPort != discoveryPort)
+        ? peer.tcpPort
+        : (existing?.tcpPort ?? (tcpPort > 0 ? tcpPort : 51821));
+    final updated = PeerInfo(
+      deviceId: peer.deviceId,
+      deviceName: peer.deviceName.isNotEmpty ? peer.deviceName : (existing?.deviceName ?? 'Peer'),
+      platform: peer.platform != DevicePlatform.unknown ? peer.platform : (existing?.platform ?? DevicePlatform.unknown),
+      ip: peer.ip.isNotEmpty ? peer.ip : (existing?.ip ?? ''),
+      tcpPort: validPort,
+      lastSeen: DateTime.now(),
+    );
+    _peers[peer.deviceId] = updated;
+    if (updated.ip.isNotEmpty) {
+      _recentPeerIps[updated.ip] = DateTime.now();
+    }
     _emit(force: isNew);
   }
 
@@ -170,7 +203,7 @@ class DiscoveryService {
   Future<List<String>> _getSubnetBroadcasts() async {
     final now = DateTime.now();
     if (_cachedSubnetBroadcasts.isNotEmpty &&
-        now.difference(_lastBroadcastCacheTime).inSeconds < 15) {
+        now.difference(_lastBroadcastCacheTime).inSeconds < 5) {
       return _cachedSubnetBroadcasts;
     }
     try {
@@ -222,9 +255,9 @@ class DiscoveryService {
       // 3. Direct unicast announcements to current peers & recently seen IPs
       final now = DateTime.now();
       final targets = <String>{
-        ..._peers.values.map((p) => p.ip),
+        ..._peers.values.map((p) => p.ip).where((ip) => ip.isNotEmpty),
         ..._recentPeerIps.entries
-            .where((e) => now.difference(e.value).inSeconds < 60)
+            .where((e) => e.key.isNotEmpty && now.difference(e.value).inSeconds < 60)
             .map((e) => e.key),
       };
 
@@ -251,10 +284,13 @@ class DiscoveryService {
   DateTime _lastEmitTime = DateTime.fromMillisecondsSinceEpoch(0);
 
   void _emit({bool force = false}) {
+    if (_peersController.isClosed) return;
     final now = DateTime.now();
     if (force || now.difference(_lastEmitTime).inMilliseconds >= 800) {
       _lastEmitTime = now;
-      _peersController.add(peers);
+      if (!_peersController.isClosed) {
+        _peersController.add(peers);
+      }
     }
   }
 
@@ -291,10 +327,14 @@ class DiscoveryService {
   }
 
   Future<void> stop() async {
+    _stopped = true;
     await sendGoodbye();
     _announceTimer?.cancel();
     _pruneTimer?.cancel();
     _socket?.close();
-    await _peersController.close();
+    _socket = null;
+    if (!_peersController.isClosed) {
+      await _peersController.close();
+    }
   }
 }

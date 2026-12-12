@@ -3,6 +3,14 @@ import 'dart:io';
 
 import 'protocol.dart';
 
+class _PendingWrite {
+  final List<int> bytes;
+  final bool flush;
+  final Completer<bool>? completer;
+
+  _PendingWrite(this.bytes, {this.flush = false, this.completer});
+}
+
 /// One live TCP connection to a peer, speaking the SwarmDrop frame
 /// protocol. Used both for the sender<->receiver control/data channel and
 /// for the direct receiver<->receiver swarm channels (same protocol on
@@ -12,6 +20,13 @@ class PeerConnection {
   final String remoteId;
   final FrameReader _reader = FrameReader();
   StreamSubscription? _sub;
+  DateTime lastReceivedAt = DateTime.now();
+  bool _closed = false;
+  final List<_PendingWrite> _controlQueue = [];
+  final List<_PendingWrite> _dataQueue = [];
+  bool _draining = false;
+
+  bool get isClosed => _closed;
 
   PeerConnection({required this.socket, required this.remoteId}) {
     // Increase receive/send buffer for large file transfers
@@ -19,46 +34,160 @@ class PeerConnection {
       socket.setOption(SocketOption.tcpNoDelay, true);
     } catch (_) {}
     _sub = socket.listen(
-      _reader.addData,
-      onDone: () => _reader.close(),
-      onError: (_) => _reader.close(),
+      (data) {
+        lastReceivedAt = DateTime.now();
+        _reader.addData(data);
+      },
+      onDone: () {
+        _closed = true;
+        _failPendingWrites();
+        _reader.close();
+      },
+      onError: (_) {
+        _closed = true;
+        _failPendingWrites();
+        _reader.close();
+      },
       cancelOnError: true,
     );
   }
 
   Stream<Frame> get frames => _reader.frames;
 
-  void sendJson(Map<String, dynamic> message) {
+  void _failPendingWrites() {
+    for (final op in _controlQueue) {
+      if (op.completer != null && !op.completer!.isCompleted) {
+        op.completer!.complete(false);
+      }
+    }
+    _controlQueue.clear();
+    for (final op in _dataQueue) {
+      if (op.completer != null && !op.completer!.isCompleted) {
+        op.completer!.complete(false);
+      }
+    }
+    _dataQueue.clear();
+  }
+
+  void _drainWrites() {
+    if (_draining) return;
+    _draining = true;
+    () async {
+      try {
+        while (!_closed &&
+            (_controlQueue.isNotEmpty || _dataQueue.isNotEmpty)) {
+          if (_controlQueue.isNotEmpty) {
+            final batch = List<_PendingWrite>.of(_controlQueue);
+            _controlQueue.clear();
+            bool needFlush = false;
+            try {
+              for (final op in batch) {
+                socket.add(op.bytes);
+                if (op.flush) needFlush = true;
+              }
+              if (needFlush) {
+                await socket.flush();
+              }
+              for (final op in batch) {
+                op.completer?.complete(true);
+              }
+            } catch (_) {
+              for (final op in batch) {
+                if (op.completer != null && !op.completer!.isCompleted) {
+                  op.completer!.complete(false);
+                }
+              }
+              break;
+            }
+          } else {
+            final op = _dataQueue.removeAt(0);
+            try {
+              socket.add(op.bytes);
+              if (op.flush) {
+                await socket.flush();
+              }
+              op.completer?.complete(true);
+            } catch (_) {
+              if (op.completer != null && !op.completer!.isCompleted) {
+                op.completer!.complete(false);
+              }
+              break;
+            }
+          }
+        }
+      } finally {
+        _draining = false;
+        if (_closed) {
+          _failPendingWrites();
+        } else if (_controlQueue.isNotEmpty || _dataQueue.isNotEmpty) {
+          _drainWrites();
+        }
+      }
+    }();
+  }
+
+  bool sendJson(Map<String, dynamic> message) {
+    if (_closed) return false;
     try {
-      socket.add(encodeJsonFrame(message));
-    } catch (_) {}
+      _controlQueue.add(_PendingWrite(encodeJsonFrame(message)));
+      _drainWrites();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Sends a potentially-large JSON message with backpressure: waits for the
   /// socket's output buffer to drain before returning. Use this for OFFER
   /// frames which can be tens of kilobytes for large files.
-  Future<void> sendJsonFlushed(Map<String, dynamic> message) async {
+  Future<bool> sendJsonFlushed(Map<String, dynamic> message) {
+    if (_closed) return Future.value(false);
     try {
-      socket.add(encodeJsonFrame(message));
-      await socket.flush();
-    } catch (_) {}
+      final completer = Completer<bool>();
+      _controlQueue.add(_PendingWrite(
+        encodeJsonFrame(message),
+        flush: true,
+        completer: completer,
+      ));
+      _drainWrites();
+      return completer.future;
+    } catch (_) {
+      return Future.value(false);
+    }
   }
 
   void sendChunk(String transferId, int chunkIndex, List<int> bytes) {
+    if (_closed) return;
     try {
-      socket.add(encodeChunkFrame(transferId, chunkIndex, bytes));
+      _dataQueue.add(
+          _PendingWrite(encodeChunkFrame(transferId, chunkIndex, bytes)));
+      _drainWrites();
     } catch (_) {}
   }
 
-  Future<void> sendChunkFlushed(
-      String transferId, int chunkIndex, List<int> bytes) async {
+  Future<bool> sendChunkFlushed(
+    String transferId,
+    int chunkIndex,
+    List<int> bytes,
+  ) {
+    if (_closed) return Future.value(false);
     try {
-      socket.add(encodeChunkFrame(transferId, chunkIndex, bytes));
-      await socket.flush();
-    } catch (_) {}
+      final completer = Completer<bool>();
+      _dataQueue.add(_PendingWrite(
+        encodeChunkFrame(transferId, chunkIndex, bytes),
+        flush: true,
+        completer: completer,
+      ));
+      _drainWrites();
+      return completer.future;
+    } catch (_) {
+      return Future.value(false);
+    }
   }
 
   Future<void> close() async {
+    _closed = true;
+    _failPendingWrites();
     await _sub?.cancel();
     _reader.close();
     try {
@@ -70,7 +199,9 @@ class PeerConnection {
       {String remoteId = ''}) async {
     final socket = await Socket.connect(host, port,
         timeout: const Duration(seconds: 10));
-    socket.setOption(SocketOption.tcpNoDelay, true);
+    try {
+      socket.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {}
     return PeerConnection(socket: socket, remoteId: remoteId);
   }
 }
@@ -79,6 +210,7 @@ class PeerConnection {
 /// file" and "a swarm peer wants a chunk I have").
 class PeerConnectionServer {
   ServerSocket? _server;
+  StreamSubscription<Socket>? _serverSub;
   final _incoming = StreamController<PeerConnection>.broadcast();
 
   Stream<PeerConnection> get incomingConnections => _incoming.stream;
@@ -90,15 +222,26 @@ class PeerConnectionServer {
     } catch (_) {
       _server = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
     }
-    _server!.listen((socket) {
-      socket.setOption(SocketOption.tcpNoDelay, true);
-      _incoming.add(PeerConnection(socket: socket, remoteId: ''));
+    _serverSub = _server!.listen((socket) {
+      try {
+        socket.setOption(SocketOption.tcpNoDelay, true);
+      } catch (_) {}
+      if (!_incoming.isClosed) {
+        _incoming.add(PeerConnection(socket: socket, remoteId: ''));
+      } else {
+        socket.destroy();
+      }
     });
     return _server!.port;
   }
 
   Future<void> stop() async {
+    await _serverSub?.cancel();
+    _serverSub = null;
     await _server?.close();
-    await _incoming.close();
+    _server = null;
+    if (!_incoming.isClosed) {
+      await _incoming.close();
+    }
   }
 }
