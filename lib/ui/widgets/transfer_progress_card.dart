@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import '../../core/models/transfer_session.dart';
 import '../../services/transfer_service.dart';
 import '../theme/app_theme.dart';
+import 'swarm_visualizer_sheet.dart';
 
 class TransferProgressCard extends StatefulWidget {
   final TransferSession session;
@@ -126,9 +127,12 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                 ? AppTheme.success
                 : (isSending ? AppTheme.accent : AppTheme.accentLight)));
 
+    void openVisualizer() {
+      SwarmVisualizerSheet.show(context, transferId: m.transferId);
+    }
+
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 5),
-      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: cardColor,
         borderRadius: BorderRadius.circular(12),
@@ -140,9 +144,16 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
                     color: AppTheme.warning.withValues(alpha: 0.4), width: 1.0)
                 : Border.all(color: AppTheme.border, width: 1.0)),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: openVisualizer,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
           Row(
             children: [
               // Minimal icon container
@@ -521,7 +532,61 @@ class _TransferProgressCardState extends State<TransferProgressCard> {
               backgroundColor: AppTheme.surfaceAlt,
             ),
           ),
+          if (m.chunkCount > 0) ...[
+            const SizedBox(height: 7),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    session.bytesFromRelayPeers > 0
+                        ? '${session.completedChunkCount}/${m.chunkCount} chunks · ${(session.p2pOffloadRatio * 100).round()}% P2P offload'
+                        : '${session.completedChunkCount}/${m.chunkCount} chunks',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: session.bytesFromRelayPeers > 0
+                          ? AppTheme.success
+                          : AppTheme.textMuted,
+                      fontSize: 10.5,
+                      fontWeight: session.bytesFromRelayPeers > 0
+                          ? FontWeight.w600
+                          : FontWeight.w500,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.hub_rounded,
+                      size: 11.5,
+                      color: AppTheme.accentLight,
+                    ),
+                    SizedBox(width: 4),
+                    Text(
+                      'Swarm View',
+                      style: TextStyle(
+                        color: AppTheme.accentLight,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    SizedBox(width: 1),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 13,
+                      color: AppTheme.accentLight,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ],
         ],
+      ),
+          ),
+        ),
       ),
     );
   }

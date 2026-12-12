@@ -149,6 +149,12 @@ class SwarmCoordinator {
 
   PeerConnection? connectionFor(String deviceId) => _connections[deviceId];
 
+  /// Device IDs with an active connection in this swarm.
+  Iterable<String> get connectedPeerIds => _connections.keys;
+
+  /// Known [PeerInfo] entries for nodes in this swarm.
+  Iterable<PeerInfo> get peerInfos => _peerInfo.values;
+
   /// All live connections in this swarm — used for broadcasting cancel frames.
   Iterable<PeerConnection> get allConnections => _connections.values;
 

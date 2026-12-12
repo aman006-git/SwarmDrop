@@ -1353,7 +1353,18 @@ class TransferEngine {
         if (bytes != null) {
           final sent = await _sendChunkToPeer(conn, transferId, index, bytes);
           if (sent) {
+            final targetId = _connRemoteId[conn] ?? conn.remoteId;
+            if (targetId.isNotEmpty) {
+              session.recordChunkSentTo(targetId, bytes.length);
+              final targetName = _connRemoteName[conn];
+              if (targetName != null && targetName.isNotEmpty) {
+                session.peerNames[targetId] = targetName;
+              }
+            }
             _onChunkSent(transferId, index);
+            if (session.direction == TransferDirection.receiving) {
+              _emit(session);
+            }
           }
         }
       } finally {
@@ -1849,6 +1860,10 @@ class TransferEngine {
     }
 
     session.markHave(payload.chunkIndex);
+    if (srcId != null && srcId.isNotEmpty) {
+      session.recordChunkReceivedFrom(
+          payload.chunkIndex, srcId, payload.bytes.length);
+    }
     if (!identical(_stores[payload.transferId], store) ||
         session.status == TransferStatus.cancelled) {
       return;
@@ -1940,6 +1955,7 @@ class TransferEngine {
         session.manifest.fileSize, session.manifest.chunkSize,
         isMultiTransfer: isMultiTransfer);
 
+    bool dispatched = false;
     for (final index in missing) {
       if (inFlight.length >= windowSize) {
         break;
@@ -1961,6 +1977,10 @@ class TransferEngine {
         'transferId': transferId,
         'chunkIndex': index,
       });
+      dispatched = true;
+    }
+    if (dispatched) {
+      _emit(session);
     }
   }
 
@@ -2318,7 +2338,32 @@ class TransferEngine {
     if (_updates.isClosed) return;
     final now = DateTime.now();
     final tId = session.manifest.transferId;
-    session.swarmPeerCount = _swarms[tId]?.swarmSize ?? 0;
+    final swarm = _swarms[tId];
+    session.swarmPeerCount = swarm?.swarmSize ?? 0;
+    session.peerNames[deviceId] = deviceName;
+    session.connectedSwarmPeerIds
+      ..clear()
+      ..addAll(swarm?.connectedPeerIds ?? const <String>[]);
+    if (swarm != null) {
+      for (final info in swarm.peerInfos) {
+        if (info.deviceName.isNotEmpty) {
+          session.peerNames[info.deviceId] = info.deviceName;
+        }
+      }
+      for (final conn in swarm.allConnections) {
+        final pid = _connRemoteId[conn] ?? conn.remoteId;
+        final pname = _connRemoteName[conn];
+        if (pid.isNotEmpty && pname != null && pname.isNotEmpty) {
+          session.peerNames[pid] = pname;
+        }
+      }
+    }
+    session.inFlightChunkSources.clear();
+    final activeInFlight = _inFlightSources[tId];
+    if (activeInFlight != null &&
+        session.status == TransferStatus.transferring) {
+      session.inFlightChunkSources.addAll(activeInFlight);
+    }
     if (session.status == TransferStatus.transferring) {
       session.updateSpeedSample(now);
     } else if (session.status == TransferStatus.paused ||

@@ -517,6 +517,10 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
           sessions.remove(tId);
           _lastSessionStatuses.remove(tId);
         } else {
+          session.peerNames[deviceId] = deviceName;
+          for (final p in peers) {
+            session.peerNames[p.deviceId] = p.deviceName;
+          }
           sessions[tId] = session;
           _lastSessionStatuses[tId] = session.status;
         }
@@ -1180,6 +1184,25 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   String get localCertFingerprint => _engine?.certFingerprint ?? '';
+
+  String get localDeviceIdOrEmpty => _ready ? deviceId : '';
+  String get localDeviceNameOrDefault => _ready ? deviceName : 'This device';
+
+  String resolvePeerName(String peerId, [TransferSession? session]) {
+    if (_ready && peerId == deviceId) {
+      return deviceName;
+    }
+    final fromSession = session?.peerNames[peerId];
+    if (fromSession != null && fromSession.isNotEmpty) {
+      return fromSession;
+    }
+    for (final p in peers) {
+      if (p.deviceId == peerId && p.deviceName.isNotEmpty) {
+        return p.deviceName;
+      }
+    }
+    return peerId.length > 8 ? 'Peer ${peerId.substring(0, 6)}' : peerId;
+  }
 
   Future<void> _restoreInterruptedTransfers(Directory saveDir) async {
     if (_engine == null) return;

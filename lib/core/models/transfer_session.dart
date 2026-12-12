@@ -52,6 +52,24 @@ class TransferSession {
   /// after a connection drop.
   final Set<String> targetPeerIds = {};
 
+  /// chunkIndex -> deviceId of the swarm peer that supplied this chunk to us.
+  final Map<int, String> chunkSources = {};
+
+  /// chunkIndex -> deviceId currently serving an in-flight chunk request.
+  final Map<int, String> inFlightChunkSources = {};
+
+  /// deviceId -> verified bytes received from that peer during this session.
+  final Map<String, int> bytesReceivedFromPeer = {};
+
+  /// deviceId -> chunk bytes sent/relayed to that peer during this session.
+  final Map<String, int> bytesSentToPeer = {};
+
+  /// Known human-readable names for swarm participants (deviceId -> name).
+  final Map<String, String> peerNames = {};
+
+  /// Peer deviceIds currently holding a live TCP connection in this swarm.
+  final Set<String> connectedSwarmPeerIds = {};
+
   TransferSession({
     required this.manifest,
     required this.direction,
@@ -62,6 +80,54 @@ class TransferSession {
     this.bytesTransferred = 0,
   })  : haveBitset = haveBitset ?? Uint8List(manifest.chunkCount),
         lastUpdate = DateTime.now();
+
+  /// Bytes received directly from the original file sender.
+  int get bytesFromOriginalSender =>
+      manifest.senderId.isEmpty ? 0 : (bytesReceivedFromPeer[manifest.senderId] ?? 0);
+
+  /// Bytes received via P2P relay from fellow receivers instead of the sender.
+  int get bytesFromRelayPeers {
+    int total = 0;
+    for (final entry in bytesReceivedFromPeer.entries) {
+      if (entry.key != manifest.senderId) {
+        total += entry.value;
+      }
+    }
+    return total;
+  }
+
+  /// Total received bytes attributed to a known source peer in this session.
+  int get totalAttributedReceivedBytes =>
+      bytesFromOriginalSender + bytesFromRelayPeers;
+
+  /// Fraction (0.0–1.0) of attributed received bytes pulled from fellow swarm peers.
+  double get p2pOffloadRatio {
+    final total = totalAttributedReceivedBytes;
+    if (total <= 0) return 0.0;
+    return (bytesFromRelayPeers / total).clamp(0.0, 1.0);
+  }
+
+  /// Total chunk bytes uploaded or relayed out to peers in this session.
+  int get totalBytesSentToPeers {
+    int total = 0;
+    for (final bytes in bytesSentToPeer.values) {
+      total += bytes;
+    }
+    return total;
+  }
+
+  void recordChunkReceivedFrom(int chunkIndex, String sourceDeviceId, int bytes) {
+    if (sourceDeviceId.isEmpty) return;
+    chunkSources[chunkIndex] = sourceDeviceId;
+    bytesReceivedFromPeer[sourceDeviceId] =
+        (bytesReceivedFromPeer[sourceDeviceId] ?? 0) + bytes;
+  }
+
+  void recordChunkSentTo(String targetDeviceId, int bytes) {
+    if (targetDeviceId.isEmpty) return;
+    bytesSentToPeer[targetDeviceId] =
+        (bytesSentToPeer[targetDeviceId] ?? 0) + bytes;
+  }
 
   bool hasChunk(int index) =>
       index >= 0 && index < haveBitset.length && haveBitset[index] == 1;
