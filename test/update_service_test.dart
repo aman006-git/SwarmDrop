@@ -48,6 +48,29 @@ void main() {
       expect(info.windowsAssetUrl, equals('https://example.com/SwarmDrop-Windows.zip'));
       expect(info.androidAssetName, equals('app-release.apk'));
       expect(info.androidAssetUrl, equals('https://example.com/app-release.apk'));
+
+      final withSetup = AppReleaseInfo.fromGitHubJson({
+        'tag_name': 'V1.0',
+        'assets': [
+          {
+            'name': 'SwarmDrop-Windows.zip',
+            'browser_download_url': 'https://example.com/SwarmDrop-Windows.zip',
+            'size': 13690748,
+          },
+          {
+            'name': 'SwarmDrop-Setup.exe',
+            'browser_download_url': 'https://example.com/SwarmDrop-Setup.exe',
+            'size': 14000000,
+          },
+          {
+            'name': 'app-release.apk',
+            'browser_download_url': 'https://example.com/app-release.apk',
+            'size': 56135915,
+          },
+        ],
+      });
+      expect(withSetup.windowsAssetName, equals('SwarmDrop-Setup.exe'));
+      expect(withSetup.windowsAssetUrl, equals('https://example.com/SwarmDrop-Setup.exe'));
     });
 
     test('checkForUpdates surfaces available release and handles silent offline failures',

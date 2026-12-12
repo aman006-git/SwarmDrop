@@ -63,9 +63,12 @@ Launch SwarmDrop on two or more devices on the **same Wi-Fi / LAN subnet** (allo
 
 ## Building Releases
 
-Automated release builds run via [release.yml](.github/workflows/release.yml) whenever a version tag (`V*` / `v*`) is pushed, or locally via:
+Automated release builds run via [release.yml](.github/workflows/release.yml) whenever a version tag (`V*` / `v*`) is pushed, publishing `SwarmDrop-Setup.exe` (via [swarmdrop.iss](windows/installer/swarmdrop.iss)), `SwarmDrop-Windows.zip`, and `app-release.apk`.
+
+To build locally:
 
 ```bash
 flutter build windows --release
+iscc windows/installer/swarmdrop.iss
 flutter build apk --release
 ```

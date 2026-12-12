@@ -56,9 +56,12 @@ class AppReleaseInfo {
     String? androidUrl;
     String? androidName;
     int? androidSize;
-    String? windowsUrl;
-    String? windowsName;
-    int? windowsSize;
+    String? windowsExeUrl;
+    String? windowsExeName;
+    int? windowsExeSize;
+    String? windowsZipUrl;
+    String? windowsZipName;
+    int? windowsZipSize;
 
     final rawAssets = json['assets'];
     if (rawAssets is List) {
@@ -75,12 +78,18 @@ class AppReleaseInfo {
           androidUrl = url;
           androidName = assetName;
           androidSize = size;
+        } else if (lower.endsWith('.exe')) {
+          if (windowsExeUrl == null || lower.contains('setup')) {
+            windowsExeUrl = url;
+            windowsExeName = assetName;
+            windowsExeSize = size;
+          }
         } else if (lower.endsWith('.zip')) {
           // Prefer an explicitly Windows-labeled zip if multiple zips exist.
-          if (windowsUrl == null || lower.contains('win')) {
-            windowsUrl = url;
-            windowsName = assetName;
-            windowsSize = size;
+          if (windowsZipUrl == null || lower.contains('win')) {
+            windowsZipUrl = url;
+            windowsZipName = assetName;
+            windowsZipSize = size;
           }
         }
       }
@@ -94,9 +103,9 @@ class AppReleaseInfo {
       androidAssetUrl: androidUrl,
       androidAssetName: androidName,
       androidAssetSize: androidSize,
-      windowsAssetUrl: windowsUrl,
-      windowsAssetName: windowsName,
-      windowsAssetSize: windowsSize,
+      windowsAssetUrl: windowsExeUrl ?? windowsZipUrl,
+      windowsAssetName: windowsExeName ?? windowsZipName,
+      windowsAssetSize: windowsExeUrl != null ? windowsExeSize : windowsZipSize,
     );
   }
 
@@ -357,6 +366,22 @@ class UpdateService extends ChangeNotifier {
       }
 
       if (Platform.isWindows) {
+        if (savedPath.toLowerCase().endsWith('.exe')) {
+          status = UpdateStatus.readyToInstall;
+          statusDetail = 'Launching SwarmDrop installer…';
+          notifyListeners();
+          await Process.start(
+            savedPath,
+            ['/SP-', '/SILENT', '/SUPPRESSMSGBOXES', '/CLOSEAPPLICATIONS'],
+            mode: ProcessStartMode.detached,
+          );
+          onBeforeSelfExit?.call();
+          Future<void>.delayed(const Duration(milliseconds: 120), () {
+            exit(0);
+          });
+          return true;
+        }
+
         final applied = await _applyWindowsZipUpdate(savedPath);
         if (!applied) {
           status = UpdateStatus.readyToInstall;
