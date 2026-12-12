@@ -138,8 +138,8 @@ jobs:
             done
           fi
 
-      - name: Build Android release APK
-        run: flutter build apk --release
+      - name: Build Android release APK (arm64)
+        run: flutter build apk --release --target-platform android-arm64
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4

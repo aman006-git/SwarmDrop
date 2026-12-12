@@ -70,5 +70,5 @@ To build locally:
 ```bash
 flutter build windows --release
 iscc windows/installer/swarmdrop.iss
-flutter build apk --release
+flutter build apk --release --target-platform android-arm64
 ```
