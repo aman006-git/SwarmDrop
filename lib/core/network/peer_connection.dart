@@ -24,9 +24,12 @@ class PeerConnection {
   StreamSubscription? _sub;
   DateTime lastReceivedAt = DateTime.now();
   bool _closed = false;
+  static const int _kFlushWindowBytes = 6 * 1024 * 1024;
+
   final List<_PendingWrite> _controlQueue = [];
   final List<_PendingWrite> _dataQueue = [];
   bool _draining = false;
+  int _unflushedDataBytes = 0;
 
   bool get isClosed => _closed;
   bool get isEncrypted => socket is SecureSocket;
@@ -110,11 +113,14 @@ class PeerConnection {
             final op = _dataQueue.removeAt(0);
             try {
               socket.add(op.bytes);
-              if (op.flush) {
+              _unflushedDataBytes += op.bytes.length;
+              if (op.flush || _unflushedDataBytes >= _kFlushWindowBytes) {
+                _unflushedDataBytes = 0;
                 await socket.flush();
               }
               op.completer?.complete(true);
             } catch (_) {
+              _unflushedDataBytes = 0;
               if (op.completer != null && !op.completer!.isCompleted) {
                 op.completer!.complete(false);
               }
@@ -177,12 +183,32 @@ class PeerConnection {
     int chunkIndex,
     List<int> bytes,
   ) {
+    return _enqueueChunk(transferId, chunkIndex, bytes, flush: true);
+  }
+
+  /// Sends a chunk with windowed TLS backpressure (flushes every ~6 MB rather
+  /// than stalling after every single chunk) so disk reads, TLS encryption,
+  /// and Wi-Fi transmission overlap continuously.
+  Future<bool> sendChunkPipelined(
+    String transferId,
+    int chunkIndex,
+    List<int> bytes,
+  ) {
+    return _enqueueChunk(transferId, chunkIndex, bytes, flush: false);
+  }
+
+  Future<bool> _enqueueChunk(
+    String transferId,
+    int chunkIndex,
+    List<int> bytes, {
+    required bool flush,
+  }) {
     if (_closed) return Future.value(false);
     try {
       final completer = Completer<bool>();
       _dataQueue.add(_PendingWrite(
         encodeChunkFrame(transferId, chunkIndex, bytes),
-        flush: true,
+        flush: flush,
         completer: completer,
       ));
       _drainWrites();

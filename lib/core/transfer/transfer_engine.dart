@@ -16,8 +16,9 @@ import 'swarm_coordinator.dart';
 
 const int kMaxSnippetBytes = 256 * 1024;
 
-/// Request window sizing: fast pipelined transfers without unbounded queueing.
-const int _kDefaultRequestWindow = 4;
+/// Request window sizing: keep TLS + Wi-Fi pipelines saturated without
+/// unbounded queueing.
+const int _kDefaultRequestWindow = 6;
 
 int _getRequestWindow(int fileSize, int chunkSize,
     {bool isMultiTransfer = false}) {
@@ -1653,10 +1654,13 @@ class TransferEngine {
     } catch (_) {}
 
     try {
-      // Flush at full unidirectional wire speed (TDD keeps opposite-direction
-      // traffic quiet during this transfer's active turn).
-      final ok = await conn.sendChunkFlushed(transferId, index, bytes);
-      await Future<void>.delayed(Duration.zero);
+      final useImmediateFlush = _turnStates.isNotEmpty;
+      final ok = useImmediateFlush
+          ? await conn.sendChunkFlushed(transferId, index, bytes)
+          : await conn.sendChunkPipelined(transferId, index, bytes);
+      if (useImmediateFlush) {
+        await Future<void>.delayed(Duration.zero);
+      }
       return ok;
     } finally {
       completer.complete();
@@ -1843,7 +1847,7 @@ class TransferEngine {
     // Track as writing and immediately request the next chunk so disk writes
     // overlap with network transit (eliminating stop-and-wait disk stalls).
     writing.add(payload.chunkIndex);
-    if (writing.length <= 2) {
+    if (writing.length <= 4) {
       _pump(payload.transferId);
     }
 

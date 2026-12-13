@@ -28,6 +28,7 @@ class ChunkStore {
 
   final File _stateFile;
   final FileManifest manifest;
+  late final Map<String, dynamic> _cachedManifestJson = manifest.toJson();
   late RandomAccessFile _raf;
   final Uint8List haveBitset;
   Future<void> _writeQueue = Future.value();
@@ -155,7 +156,7 @@ class ChunkStore {
       await _raf.writeFrom(bytes);
       haveBitset[index] = 1;
       _writesSincePersist++;
-      if (isComplete || _writesSincePersist >= 16) {
+      if (isComplete || _writesSincePersist >= 48) {
         _writesSincePersist = 0;
         await _persistState();
       }
@@ -173,7 +174,7 @@ class ChunkStore {
         'transferId': manifest.transferId,
         'fileName': manifest.fileName,
         'have': haveBitset.toList(),
-        'manifest': manifest.toJson(),
+        'manifest': _cachedManifestJson,
       }));
     } catch (_) {}
   }
