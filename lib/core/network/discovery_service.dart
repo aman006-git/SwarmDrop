@@ -20,6 +20,7 @@ class DiscoveryService {
   final String deviceName;
   final DevicePlatform platform;
   final int tcpPort;
+  int fastPort;
   final String certFingerprint;
 
   RawDatagramSocket? _socket;
@@ -43,6 +44,7 @@ class DiscoveryService {
     required this.deviceName,
     required this.platform,
     required this.tcpPort,
+    this.fastPort = 0,
     this.certFingerprint = '',
   });
 
@@ -157,15 +159,18 @@ class DiscoveryService {
     }
   }
 
-  void _sendDirectAnnounce(String targetIp) {
-    try {
-      final payload = utf8.encode(jsonEncode({
+  Map<String, dynamic> _announceBody() => {
         'deviceId': deviceId,
         'deviceName': deviceName,
         'platform': platform.name,
         'tcpPort': tcpPort,
+        if (fastPort > 0) 'fastPort': fastPort,
         if (certFingerprint.isNotEmpty) 'certFp': certFingerprint,
-      }));
+      };
+
+  void _sendDirectAnnounce(String targetIp) {
+    try {
+      final payload = utf8.encode(jsonEncode(_announceBody()));
       _socket?.send(payload, InternetAddress(targetIp), discoveryPort);
     } catch (_) {}
   }
@@ -191,6 +196,9 @@ class DiscoveryService {
       platform: peer.platform != DevicePlatform.unknown ? peer.platform : (existing?.platform ?? DevicePlatform.unknown),
       ip: peer.ip.isNotEmpty ? peer.ip : (existing?.ip ?? ''),
       tcpPort: validPort,
+      fastPort: peer.fastPort > 0
+          ? peer.fastPort
+          : (existing?.fastPort ?? 0),
       certFingerprint: peer.certFingerprint.isNotEmpty
           ? peer.certFingerprint
           : (existing?.certFingerprint ?? ''),
@@ -240,13 +248,7 @@ class DiscoveryService {
     if (_socket == null) return;
 
     try {
-      final payload = utf8.encode(jsonEncode({
-        'deviceId': deviceId,
-        'deviceName': deviceName,
-        'platform': platform.name,
-        'tcpPort': tcpPort,
-        if (certFingerprint.isNotEmpty) 'certFp': certFingerprint,
-      }));
+      final payload = utf8.encode(jsonEncode(_announceBody()));
 
       // 1. Global broadcast
       _socket?.send(payload, InternetAddress('255.255.255.255'), discoveryPort);

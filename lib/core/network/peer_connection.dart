@@ -254,11 +254,27 @@ class PeerConnection {
     String host,
     int port, {
     String remoteId = '',
+    bool useTls = true,
     TlsIdentity? clientIdentity,
     String? expectedFingerprint,
     bool Function(String remoteId, String actualFingerprint)?
         onVerifyFingerprint,
   }) async {
+    if (!useTls) {
+      final socket = await Socket.connect(
+        host,
+        port,
+        timeout: const Duration(seconds: 10),
+      );
+      try {
+        socket.setOption(SocketOption.tcpNoDelay, true);
+      } catch (_) {}
+      return PeerConnection(
+        socket: socket,
+        remoteId: remoteId,
+      );
+    }
+
     final ctx = SecurityContext(withTrustedRoots: false);
     String? verifiedFp;
     final socket = await SecureSocket.connect(
@@ -298,11 +314,14 @@ class PeerConnection {
 class PeerConnectionServer {
   SecureServerSocket? _server;
   StreamSubscription<SecureSocket>? _serverSub;
+  ServerSocket? _fastServer;
+  StreamSubscription<Socket>? _fastServerSub;
   final _incoming = StreamController<PeerConnection>.broadcast();
   TlsIdentity? _identity;
 
   Stream<PeerConnection> get incomingConnections => _incoming.stream;
   int get port => _server?.port ?? 0;
+  int get fastPort => _fastServer?.port ?? 0;
   String get certFingerprint => _identity?.fingerprint ?? '';
 
   Future<int> start({
@@ -350,7 +369,42 @@ class PeerConnectionServer {
     return _server!.port;
   }
 
+  /// Starts an optional unencrypted plain-TCP listener for high-speed bulk
+  /// transfers when Fast LAN Mode is enabled on trusted networks.
+  Future<int> startFastServer({int preferredPort = 51822}) async {
+    if (_fastServer != null) return _fastServer!.port;
+    try {
+      _fastServer =
+          await ServerSocket.bind(InternetAddress.anyIPv4, preferredPort);
+    } catch (_) {
+      _fastServer = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+    }
+    _fastServerSub = _fastServer!.listen(
+      (socket) {
+        try {
+          socket.setOption(SocketOption.tcpNoDelay, true);
+        } catch (_) {}
+        if (!_incoming.isClosed) {
+          _incoming.add(PeerConnection(socket: socket, remoteId: ''));
+        } else {
+          socket.destroy();
+        }
+      },
+      onError: (_) {},
+      cancelOnError: false,
+    );
+    return _fastServer!.port;
+  }
+
+  Future<void> stopFastServer() async {
+    await _fastServerSub?.cancel();
+    _fastServerSub = null;
+    await _fastServer?.close();
+    _fastServer = null;
+  }
+
   Future<void> stop() async {
+    await stopFastServer();
     await _serverSub?.cancel();
     _serverSub = null;
     await _server?.close();

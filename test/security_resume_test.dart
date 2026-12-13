@@ -482,4 +482,109 @@ void main() {
     await engineB2.dispose();
     await tempDir.delete(recursive: true);
   });
+
+  test('Fast LAN Mode transfers via plain TCP while TLS toggle enforces encrypted sockets',
+      () async {
+    final parsed = PeerInfo.fromJson({
+      'deviceId': 'peer-x',
+      'deviceName': 'Peer X',
+      'platform': 'windows',
+      'ip': '127.0.0.1',
+      'tcpPort': 51821,
+      'fastPort': 51822,
+    });
+    expect(parsed.fastPort, equals(51822));
+    expect(parsed.toJson()['fastPort'], equals(51822));
+
+    final tempDir =
+        await Directory.systemTemp.createTemp('swarmdrop_fast_tls_toggle_');
+    final dirA = Directory(p.join(tempDir.path, 'A'))..createSync();
+    final dirB = Directory(p.join(tempDir.path, 'B'))..createSync();
+    final payload = Uint8List(2 * 1024 * 1024 + 555);
+    for (int i = 0; i < payload.length; i++) {
+      payload[i] = (i * 19 + 1) % 251;
+    }
+    final srcFile = File(p.join(dirA.path, 'fast.bin'))..writeAsBytesSync(payload);
+
+    final idA = await TlsIdentity.generate(commonName: 'A');
+    final idB = await TlsIdentity.generate(commonName: 'B');
+
+    final engineA = TransferEngine(
+      deviceId: 'dev-a',
+      deviceName: 'Dev A',
+      platform: DevicePlatform.windows,
+      defaultSaveDir: dirA.path,
+      encryptFileTransfers: false,
+      tlsIdentity: idA,
+    );
+    final engineB = TransferEngine(
+      deviceId: 'dev-b',
+      deviceName: 'Dev B',
+      platform: DevicePlatform.android,
+      defaultSaveDir: dirB.path,
+      encryptFileTransfers: false,
+      tlsIdentity: idB,
+      onIncomingOffer: (m, f) async => p.join(dirB.path, m.fileName),
+    );
+
+    await engineA.start();
+    final portB = await engineB.start();
+    expect(engineA.advertisedFastPort, greaterThan(0));
+    expect(engineB.advertisedFastPort, greaterThan(0));
+
+    // Pairing MUST still use encrypted TLS even in Fast LAN mode.
+    final pairConn = await engineA.connectToPeer(
+      PeerInfo(
+        deviceId: 'dev-b',
+        deviceName: 'Dev B',
+        platform: DevicePlatform.android,
+        ip: '127.0.0.1',
+        tcpPort: portB,
+        fastPort: engineB.advertisedFastPort,
+        certFingerprint: idB.fingerprint,
+      ),
+      isPairing: true,
+    );
+    expect(pairConn.isEncrypted, isTrue);
+    await pairConn.close();
+
+    // Data transfer uses fastPort (plain TCP) when both allow Fast LAN mode.
+    final doneFast = Completer<void>();
+    final sub1 = engineB.sessionUpdates.listen((s) {
+      if (s.status == TransferStatus.completed && !doneFast.isCompleted) {
+        doneFast.complete();
+      }
+    });
+    await engineA.sendFile(
+      srcFile,
+      [
+        PeerInfo(
+          deviceId: 'dev-b',
+          deviceName: 'Dev B',
+          platform: DevicePlatform.android,
+          ip: '127.0.0.1',
+          tcpPort: portB,
+          fastPort: engineB.advertisedFastPort,
+          certFingerprint: idB.fingerprint,
+        ),
+      ],
+    );
+    await doneFast.future.timeout(const Duration(seconds: 10));
+    expect(File(p.join(dirB.path, 'fast.bin')).readAsBytesSync(), equals(payload));
+    await sub1.cancel();
+
+    // Toggling TLS ON stops fastServer and enforces SecureSocket transfers.
+    await engineB.setEncryptFileTransfers(true);
+    expect(engineB.advertisedFastPort, equals(0));
+    await engineA.setEncryptFileTransfers(true);
+    expect(engineA.advertisedFastPort, equals(0));
+
+    // Toggling back OFF restores fastPort.
+    await engineB.setEncryptFileTransfers(false);
+    expect(engineB.advertisedFastPort, greaterThan(0));
+
+    await engineA.dispose();
+    await engineB.dispose();
+    await tempDir.delete(recursive: true);
+  });
 }

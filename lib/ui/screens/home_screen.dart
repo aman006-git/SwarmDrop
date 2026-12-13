@@ -1650,6 +1650,29 @@ class _HomeScreenState extends State<HomeScreen> {
                         setSheetState(() {});
                       },
                     ),
+                    SwitchListTile(
+                      secondary: Icon(
+                        svc.encryptFileTransfers
+                            ? Icons.lock_outline_rounded
+                            : Icons.bolt_rounded,
+                        color: svc.encryptFileTransfers
+                            ? AppTheme.success
+                            : AppTheme.accentLight,
+                      ),
+                      title: const Text('Encrypt File Transfers (TLS)'),
+                      subtitle: Text(
+                        svc.encryptFileTransfers
+                            ? 'Encrypted end-to-end (recommended on public Wi-Fi)'
+                            : 'Fast LAN mode (direct TCP · ~3× faster on trusted Wi-Fi)',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      value: svc.encryptFileTransfers,
+                      activeThumbColor: AppTheme.accent,
+                      onChanged: (enabled) async {
+                        await svc.setEncryptFileTransfers(enabled);
+                        if (ctx.mounted) setSheetState(() {});
+                      },
+                    ),
                     if (svc.localCertFingerprint.isNotEmpty) ...[
                       const Divider(),
                       ListTile(

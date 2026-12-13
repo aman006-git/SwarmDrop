@@ -111,6 +111,7 @@ class TransferEngine {
   void Function(TextSnippetItem snippet)? onTextSnippetReceived;
 
   final String defaultSaveDir;
+  bool encryptFileTransfers;
   TlsIdentity? _tlsIdentity;
   final Map<String, String> _knownPeerFingerprints = {};
   bool Function(String remoteDeviceId, String actualFingerprint,
@@ -119,12 +120,14 @@ class TransferEngine {
       onPeerFingerprintVerified;
 
   String get certFingerprint => _tlsIdentity?.fingerprint ?? '';
+  int get advertisedFastPort => encryptFileTransfers ? 0 : server.fastPort;
 
   TransferEngine({
     required this.deviceId,
     required this.deviceName,
     required this.platform,
     required this.defaultSaveDir,
+    this.encryptFileTransfers = false,
     TlsIdentity? tlsIdentity,
     this.bidirectionalTurnDuration = const Duration(milliseconds: 1800),
     Future<String?> Function(FileManifest, PeerInfo)? onIncomingOffer,
@@ -144,8 +147,36 @@ class TransferEngine {
   Future<int> start() async {
     _tlsIdentity ??= await TlsIdentity.generate(commonName: deviceId);
     final port = await server.start(tlsIdentity: _tlsIdentity);
+    if (!encryptFileTransfers) {
+      await server.startFastServer();
+    }
     _serverSub = server.incomingConnections.listen(_handleConnection);
     return port;
+  }
+
+  Future<void> setEncryptFileTransfers(bool enabled) async {
+    encryptFileTransfers = enabled;
+    if (enabled) {
+      await server.stopFastServer();
+    } else {
+      await server.startFastServer();
+    }
+  }
+
+  Future<PeerConnection> _connectForData(PeerInfo peer) async {
+    if (!encryptFileTransfers && peer.fastPort > 0) {
+      try {
+        return await PeerConnection.connect(
+          peer.ip,
+          peer.fastPort,
+          remoteId: peer.deviceId,
+          useTls: false,
+        );
+      } catch (_) {
+        // Fallback to TLS if the peer closed fastPort (e.g. just enabled TLS).
+      }
+    }
+    return _connectSecure(peer);
   }
 
   Future<PeerConnection> _connectSecure(PeerInfo peer,
@@ -176,6 +207,11 @@ class TransferEngine {
 
   bool _verifyInboundPeer(PeerConnection conn, String remoteId,
       {bool isPairing = false}) {
+    if (!conn.isEncrypted) {
+      // Pairing always requires TLS; data connections on plain TCP are only
+      // accepted when Fast LAN Mode is enabled locally.
+      return !isPairing && !encryptFileTransfers;
+    }
     final fp = conn.peerFingerprint;
     if (fp == null || fp.isEmpty) return true;
     final expected = _knownPeerFingerprints[remoteId];
@@ -285,7 +321,7 @@ class TransferEngine {
   ) async {
     PeerConnection? conn;
     try {
-      conn = await _connectSecure(target);
+      conn = await _connectForData(target);
       _connRemoteId[conn] = target.deviceId;
       _connRemoteName[conn] = target.deviceName;
       _listen(conn);
@@ -296,6 +332,7 @@ class TransferEngine {
         'deviceName': deviceName,
         'platform': platform.name,
         'tcpPort': server.port,
+        if (advertisedFastPort > 0) 'fastPort': advertisedFastPort,
         'transferId': manifest.transferId,
       });
       if (!helloOk) {
@@ -306,6 +343,7 @@ class TransferEngine {
       final offerOk = await conn.sendJsonFlushed({
         'type': MsgType.offer,
         'tcpPort': server.port,
+        if (advertisedFastPort > 0) 'fastPort': advertisedFastPort,
         ...manifest.toJson(),
       });
       if (!offerOk) {
@@ -390,7 +428,13 @@ class TransferEngine {
   // INBOUND CONNECTION ROUTING
   // ---------------------------------------------------------------------
 
-  void _handleConnection(PeerConnection conn) => _listen(conn);
+  void _handleConnection(PeerConnection conn) {
+    if (encryptFileTransfers && !conn.isEncrypted) {
+      conn.destroy();
+      return;
+    }
+    _listen(conn);
+  }
 
   final Map<String, Map<int, DateTime>> _requestTimes = {};
 
@@ -544,6 +588,7 @@ class TransferEngine {
                 platform: peerPlatform,
                 ip: remoteIp,
                 tcpPort: remotePort,
+                fastPort: (msg['fastPort'] as num?)?.toInt() ?? 0,
                 certFingerprint: _knownPeerFingerprints[fromId] ?? '',
               ),
               conn,
@@ -935,12 +980,14 @@ class TransferEngine {
     final senderId = _connRemoteId[conn] ?? manifest.senderId;
     final senderName = _connRemoteName[conn] ?? 'Peer';
     final serverPort = (msg['tcpPort'] as num?)?.toInt() ?? 51821;
+    final serverFastPort = (msg['fastPort'] as num?)?.toInt() ?? 0;
     final senderInfo = PeerInfo(
       deviceId: senderId,
       deviceName: senderName,
       platform: DevicePlatform.unknown,
       ip: (conn.socket.remoteAddress).address,
       tcpPort: serverPort,
+      fastPort: serverFastPort,
     );
 
     await _acceptOffer(conn, manifest, senderInfo);
@@ -1015,6 +1062,7 @@ class TransferEngine {
         'transferId': manifest.transferId,
         'deviceId': deviceId,
         'tcpPort': server.port,
+        if (advertisedFastPort > 0) 'fastPort': advertisedFastPort,
         'have': store.haveIndices,
       });
 
@@ -1060,6 +1108,7 @@ class TransferEngine {
         'transferId': manifest.transferId,
         'deviceId': deviceId,
         'tcpPort': server.port,
+        if (advertisedFastPort > 0) 'fastPort': advertisedFastPort,
         'have': store.haveIndices,
       });
 
@@ -1129,6 +1178,7 @@ class TransferEngine {
       'transferId': manifest.transferId,
       'deviceId': deviceId,
       'tcpPort': server.port,
+      if (advertisedFastPort > 0) 'fastPort': advertisedFastPort,
       'have': store.haveIndices,
     });
 
@@ -1200,6 +1250,7 @@ class TransferEngine {
           platform: DevicePlatform.unknown,
           ip: remoteIp,
           tcpPort: (msg['tcpPort'] as num?)?.toInt() ?? 51821,
+          fastPort: (msg['fastPort'] as num?)?.toInt() ?? 0,
           certFingerprint: _knownPeerFingerprints[devId] ?? '',
         ),
         conn,
@@ -1296,7 +1347,7 @@ class TransferEngine {
         continue;
       }
       try {
-        final conn = await _connectSecure(info);
+        final conn = await _connectForData(info);
         _connRemoteId[conn] = info.deviceId;
         _listen(conn);
         conn.sendJson({
@@ -1305,6 +1356,7 @@ class TransferEngine {
           'deviceName': deviceName,
           'platform': platform.name,
           'tcpPort': server.port,
+          if (advertisedFastPort > 0) 'fastPort': advertisedFastPort,
           'transferId': transferId,
         });
         swarm.addPeer(info, conn, sendPeerList: false);
@@ -2194,7 +2246,7 @@ class TransferEngine {
     if (swarm.connectionFor(senderPeer.deviceId) != null) return;
 
     try {
-      final conn = await _connectSecure(senderPeer);
+      final conn = await _connectForData(senderPeer);
       _connRemoteId[conn] = senderPeer.deviceId;
       _listen(conn);
 
@@ -2206,6 +2258,7 @@ class TransferEngine {
         'deviceName': deviceName,
         'platform': platform.name,
         'tcpPort': server.port,
+        if (advertisedFastPort > 0) 'fastPort': advertisedFastPort,
         'transferId': transferId,
       });
 
@@ -2214,6 +2267,7 @@ class TransferEngine {
         'transferId': transferId,
         'deviceId': deviceId,
         'tcpPort': server.port,
+        if (advertisedFastPort > 0) 'fastPort': advertisedFastPort,
         'have': store?.haveIndices ?? session.haveIndices,
       });
 

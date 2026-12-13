@@ -57,6 +57,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
 
   bool receiveModeEnabled = true;
   bool backgroundModeEnabled = true;
+  bool encryptFileTransfers = false;
   final BackgroundPlatformBridge _backgroundBridge = BackgroundPlatformBridge();
   bool? _lastBgEnabled;
   int? _lastBgActiveCount;
@@ -326,6 +327,10 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         if (savedBg is bool) {
           backgroundModeEnabled = savedBg;
         }
+        final savedTls = decoded['encryptFileTransfers'];
+        if (savedTls is bool) {
+          encryptFileTransfers = savedTls;
+        }
         final savedId = decoded['deviceId'];
         if (savedId is String && savedId.isNotEmpty) {
           return savedId;
@@ -345,6 +350,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
           'autoAcceptPeerIds': autoAcceptPeerIds.toList(),
           'trustedPeerFingerprints': trustedPeerFingerprints,
           'backgroundModeEnabled': backgroundModeEnabled,
+          'encryptFileTransfers': encryptFileTransfers,
         }),
         flush: true,
       );
@@ -395,6 +401,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         deviceName: deviceName,
         platform: platform,
         defaultSaveDir: saveDir.path,
+        encryptFileTransfers: encryptFileTransfers,
         tlsIdentity: tlsIdentity,
         onVerifyPeerCertificate: (peerId, actualFp, {isPairing = false}) {
           final pinned = trustedPeerFingerprints[peerId];
@@ -550,6 +557,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         deviceName: deviceName,
         platform: platform,
         tcpPort: port,
+        fastPort: _engine!.advertisedFastPort,
         certFingerprint: _engine!.certFingerprint,
       );
       _discovery!.isPeerConnected = (id) =>
@@ -1230,6 +1238,17 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
 
   void setReceiveMode(bool enabled) {
     receiveModeEnabled = enabled;
+    notifyListeners();
+  }
+
+  Future<void> setEncryptFileTransfers(bool enabled) async {
+    encryptFileTransfers = enabled;
+    await _engine?.setEncryptFileTransfers(enabled);
+    if (_discovery != null) {
+      _discovery!.fastPort = _engine?.advertisedFastPort ?? 0;
+      unawaited(_discovery!.rebind());
+    }
+    unawaited(_savePrefs());
     notifyListeners();
   }
 
