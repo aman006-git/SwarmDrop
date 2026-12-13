@@ -6,7 +6,7 @@ import 'package:open_filex/open_filex.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
-const String kAppVersion = '1.0.0';
+const String kAppVersion = '1.1.0';
 const String kGitHubOwner = 'aman006-git';
 const String kGitHubRepo = 'SwarmDrop';
 
