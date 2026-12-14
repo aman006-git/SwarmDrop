@@ -38,6 +38,17 @@ class PeerTile extends StatelessWidget {
     }
   }
 
+  String get _platformLabel {
+    switch (peer.platform) {
+      case DevicePlatform.windows:
+        return 'Windows';
+      case DevicePlatform.android:
+        return 'Android';
+      case DevicePlatform.unknown:
+        return 'Nearby device';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final isConnected = connectionState == PeerConnectionState.connected;
@@ -119,7 +130,7 @@ class PeerTile extends StatelessWidget {
                       children: [
                         Flexible(
                           child: Text(
-                            peer.ip,
+                            _platformLabel,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(

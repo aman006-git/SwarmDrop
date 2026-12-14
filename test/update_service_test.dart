@@ -15,6 +15,7 @@ void main() {
       expect(UpdateService.isRemoteNewer('v1.0.0', '1.0.0'), isFalse);
       expect(UpdateService.isRemoteNewer('V1.1', '1.0.0'), isTrue);
       expect(UpdateService.isRemoteNewer('V1.1.1', '1.1.0'), isTrue);
+      expect(UpdateService.isRemoteNewer('V1.1.2', '1.1.1'), isTrue);
       expect(UpdateService.isRemoteNewer('v1.0.1', '1.0.0'), isTrue);
       expect(UpdateService.isRemoteNewer('v2.0', '1.9.9'), isTrue);
       expect(UpdateService.isRemoteNewer('V1.0-rc1', '1.0.0'), isFalse);

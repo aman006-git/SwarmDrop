@@ -211,8 +211,8 @@ class _HomeScreenState extends State<HomeScreen> {
               children: [
                 Text(
                   isBatch
-                      ? '${from.deviceName} (${from.ip}) wants to send you ${manifest.batchCount} files:'
-                      : '${from.deviceName} (${from.ip}) wants to send you a file:',
+                      ? '${from.deviceName} wants to send you ${manifest.batchCount} files:'
+                      : '${from.deviceName} wants to send you a file:',
                   style: const TextStyle(
                     color: AppTheme.textSecondary,
                     fontSize: 13,
@@ -543,7 +543,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
           content: Text(
-            '${from.deviceName} (${from.ip}) wants to connect for transfers.',
+            '${from.deviceName} wants to connect for transfers.',
             style: const TextStyle(
               color: AppTheme.textSecondary,
               fontSize: 13,
@@ -649,7 +649,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ),
                                 ),
                                 Text(
-                                  '${peer.ip} · Paired',
+                                  '${peer.platform == DevicePlatform.windows ? 'Windows' : (peer.platform == DevicePlatform.android ? 'Android' : 'Device')} · Paired',
                                   style: const TextStyle(
                                     fontSize: 12,
                                     color: AppTheme.textMuted,

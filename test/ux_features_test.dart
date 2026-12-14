@@ -470,4 +470,31 @@ void main() {
     expect(result, isNull);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('PeerTile shows platform label and hides peer IP address',
+      (tester) async {
+    final peer = PeerInfo(
+      deviceId: 'peer-1',
+      deviceName: 'Pixel 8',
+      platform: DevicePlatform.android,
+      ip: '192.168.1.42',
+      tcpPort: 51821,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: PeerTile(
+            peer: peer,
+            selected: false,
+            onTap: () {},
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('Pixel 8'), findsOneWidget);
+    expect(find.text('Android'), findsOneWidget);
+    expect(find.text('192.168.1.42'), findsNothing);
+  });
 }
