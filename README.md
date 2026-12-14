@@ -7,27 +7,38 @@
 </p>
 
 <p align="center">
-  Cross-platform (<strong>Windows + Android</strong>) LAN file-transfer app featuring TLS-encrypted P2P chunk swarming, Group Drop broadcasting, a Live Swarm Visualizer, and byte-exact resumability.
+  Cross-platform (<strong>Windows + Android</strong>) LAN file-transfer app featuring Fast LAN Mode (with optional TLS encryption), P2P chunk swarming, Group Drop broadcasting, a Live Swarm Visualizer, and byte-exact resumability.
 </p>
 
 ---
 
+## Download & Install
+
+Grab the latest builds from [GitHub Releases](https://github.com/aman006-git/SwarmDrop/releases):
+
+- **Windows Installer (recommended):** `SwarmDrop-Setup.exe` — installs SwarmDrop with Start Menu / Desktop shortcuts and standard Add/Remove Programs support.
+- **Windows Portable:** `SwarmDrop-Windows.zip` — extract and run `swarmdrop.exe` directly with no installation required.
+- **Android (`arm64-v8a`):** `app-release.apk` — sideload the signed APK on Android phones/tablets.
+
+Once installed, SwarmDrop automatically checks GitHub Releases for newer versions and lets you download and install updates right from the app.
+
 ## Features
 
 - **Zero-Config LAN Discovery** (`lib/core/network/discovery_service.dart`): Peers find each other automatically over UDP broadcast on port `51820`—no accounts, cables, or manual IP setup.
-- **Encrypted TLS + Certificate Pinning** (`lib/core/network/tls_identity.dart`, `lib/core/network/peer_connection.dart`): Every peer generates a persistent ECDSA P-256 certificate and verifies pinned SHA-256 fingerprints during handshake.
+- **Fast LAN Mode & Optional TLS Encryption** (`lib/core/network/tls_identity.dart`, `lib/core/network/peer_connection.dart`): Device pairing and identity verification always run over TLS with ECDSA P-256 certificate pinning (`tcpPort`). File transfers default to **Fast LAN Mode** over direct TCP (`fastPort`) for maximum Wi-Fi speed, with an **Encrypt File Transfers (TLS)** toggle in Settings when using untrusted or public Wi-Fi.
+- **Smooth Bidirectional Transfers** (`lib/core/transfer/transfer_engine.dart`): Coordinates two-way sends via Time-Division Duplex (TDD) turn sharing so simultaneous Windows ↔ Android transfers keep moving without starving either direction, with immediate turn handoff on pause/cancel.
 - **One-to-Many Group Drop & P2P Swarming** (`lib/core/transfer/swarm_coordinator.dart`): When sending to 2+ paired devices, receivers exchange `PEER_LIST` + `HAVE` gossip and pull/relay verified chunks directly between each other, offloading the sender's Wi-Fi uplink.
 - **Live Swarm Visualizer** (`lib/ui/widgets/swarm_visualizer_sheet.dart`): Tap any transfer card to inspect the real-time peer mesh topology, color-coded `haveBitset` chunk map, and P2P offload statistics.
-- **Cross-Restart Resumable Transfers** (`lib/core/storage/chunk_store.dart`): Pre-allocates `.tmp` targets and persists `.swarmdrop` bitsets + outgoing `pending_sends.json` so interrupted multi-GB transfers resume cleanly even after restarting either device.
+- **Cross-Restart Resumable Transfers** (`lib/core/storage/chunk_store.dart`): Pre-allocates `.tmp` targets and persists `.swarmdrop` bitsets + outgoing `pending_sends.json` so unexpected interruptions resume cleanly even after restarting either device, while explicit cancel (`×`) cleans up temporary files on both peers.
 - **Drag & Drop, Folders & Text Snippets**: Windows drag-and-drop onto the window or directly onto a peer tile, recursive folder sends preserving subfolders, and instant text/URL clipboard snippet sharing.
-- **Background & Tray Support** (`lib/services/background_service.dart`, `SwarmDropForegroundService.kt`): Keeps active transfers alive with an Android foreground `dataSync` service and a Windows system tray status icon.
-- **In-App Updates & CI Releases** (`lib/services/update_service.dart`, `.github/workflows/release.yml`): Checks GitHub Releases (`V1.0+`) for newer Android `.apk` and Windows `.zip` builds.
+- **Background & Tray Support** (`lib/services/background_service.dart`, `SwarmDropForegroundService.kt`): Keeps active transfers alive with an Android foreground `dataSync` service and a Windows system tray status icon while running.
+- **In-App Updates & CI Releases** (`lib/services/update_service.dart`, `.github/workflows/release.yml`): Checks GitHub Releases (`V1.0+`) for newer Windows (`SwarmDrop-Setup.exe` / `SwarmDrop-Windows.zip`) and Android (`app-release.apk`) builds.
 
 ## How It Works
 
-1. **Discovery**: Devices announce their ID, name, platform, TCP port, and TLS fingerprint on UDP `51820` and pair over TLS.
+1. **Discovery**: Devices announce their ID, name, platform, TLS `tcpPort`, optional `fastPort`, and TLS fingerprint on UDP `51820` and pair over TLS.
 2. **Adaptive Chunking** (`lib/core/transfer/file_chunker.dart`): Files are split into adaptive chunks (`512 KB`, `1 MB`, or `2 MB`), with upfront per-chunk SHA-256 verification for files under `50 MB` and fast head/tail fingerprinting for larger files.
-3. **Wire Protocol** (`lib/core/network/protocol.dart`): Multiplexes JSON control messages and binary chunk payloads over a single length-prefixed TLS stream per peer pair, with Time-Division Duplex (TDD) turn coordination for smooth bidirectional transfers.
+3. **Wire Protocol** (`lib/core/network/protocol.dart`): Multiplexes JSON control messages and binary chunk payloads over a length-prefixed stream (direct TCP in Fast LAN Mode, or TLS when **Encrypt File Transfers (TLS)** is enabled on either peer), with Time-Division Duplex (TDD) turn coordination for smooth bidirectional transfers.
 4. **Swarming & Resume**: Each verified chunk is written straight to its byte offset inside `<file>.tmp` alongside a `.swarmdrop` bitset sidecar and announced via `HAVE` gossip so other receivers can pull chunks from peers immediately.
 
 ## Project Layout
@@ -72,3 +83,7 @@ flutter build windows --release
 iscc windows/installer/swarmdrop.iss
 flutter build apk --release --target-platform android-arm64
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).
