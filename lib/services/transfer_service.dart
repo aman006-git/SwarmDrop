@@ -39,8 +39,12 @@ class IncomingOfferDecision {
 /// widgets — swap this layer out later for whatever the Figma-driven UI
 /// needs without touching the network/transfer core above it.
 class TransferService extends ChangeNotifier with WidgetsBindingObserver {
+  static const int maxDeviceNameLength = 40;
+
   late final String deviceId;
-  late final String deviceName;
+  String deviceName = 'This device';
+  String _defaultDeviceName = 'SwarmDrop device';
+  String? customDeviceName;
   late final DevicePlatform platform;
 
   DiscoveryService? _discovery;
@@ -331,6 +335,11 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         if (savedTls is bool) {
           encryptFileTransfers = savedTls;
         }
+        final savedCustomName = decoded['customDeviceName'];
+        if (savedCustomName is String) {
+          final cleaned = sanitizeDeviceName(savedCustomName);
+          customDeviceName = cleaned.isNotEmpty ? cleaned : null;
+        }
         final savedId = decoded['deviceId'];
         if (savedId is String && savedId.isNotEmpty) {
           return savedId;
@@ -347,6 +356,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
       await file.writeAsString(
         jsonEncode({
           'deviceId': deviceId,
+          if (customDeviceName != null) 'customDeviceName': customDeviceName,
           'autoAcceptPeerIds': autoAcceptPeerIds.toList(),
           'trustedPeerFingerprints': trustedPeerFingerprints,
           'backgroundModeEnabled': backgroundModeEnabled,
@@ -365,7 +375,11 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     try {
       final savedDeviceId = await _loadPrefs();
       deviceId = savedDeviceId ?? _uuid.v4();
-      deviceName = _guessDeviceName();
+      _defaultDeviceName = await _resolveDefaultDeviceName();
+      if (_disposed) return;
+      deviceName = (customDeviceName != null && customDeviceName!.isNotEmpty)
+          ? customDeviceName!
+          : _defaultDeviceName;
       platform = Platform.isWindows
           ? DevicePlatform.windows
           : (Platform.isAndroid
@@ -448,6 +462,7 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
         onPeerActivity: (remoteId) => _discovery?.refreshPeer(remoteId),
         onPeerSelected: (remoteId, name) {
           peerConnectionStatus[remoteId] = PeerConnectionState.connected;
+          _discovery?.updatePeerName(remoteId, name);
           _discovery?.refreshPeer(remoteId);
           notifyListeners();
         },
@@ -699,14 +714,74 @@ class TransferService extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
+  static String sanitizeDeviceName(String raw) {
+    final collapsed = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (collapsed.isEmpty) return '';
+    if (collapsed.length <= maxDeviceNameLength) return collapsed;
+    return collapsed.substring(0, maxDeviceNameLength).trimRight();
+  }
+
+  String get defaultDeviceName => _defaultDeviceName;
+  bool get hasCustomDeviceName =>
+      customDeviceName != null && customDeviceName!.isNotEmpty;
+
+  /// Updates the discoverable device name (or resets to the default
+  /// model/hostname when [newName] is null or blank) and re-announces on LAN.
+  Future<void> setDeviceName(String? newName) async {
+    final cleaned = newName == null ? '' : sanitizeDeviceName(newName);
+    if (cleaned.isEmpty) {
+      customDeviceName = null;
+      deviceName = _defaultDeviceName;
+    } else {
+      customDeviceName = cleaned;
+      deviceName = cleaned;
+    }
+
+    _engine?.updateDeviceName(deviceName);
+    if (_discovery != null) {
+      unawaited(_discovery!.updateLocalDeviceName(deviceName));
+    }
+
+    for (final entry in List.of(activePeerConnections.entries)) {
+      try {
+        entry.value.sendJson({
+          'type': MsgType.hello,
+          'deviceId': deviceId,
+          'deviceName': deviceName,
+          'platform': platform.name,
+          'tcpPort': _discovery?.tcpPort ?? _engine?.server.port ?? 51821,
+          if ((_engine?.advertisedFastPort ?? 0) > 0)
+            'fastPort': _engine!.advertisedFastPort,
+        });
+      } catch (_) {}
+    }
+
+    unawaited(_savePrefs());
+    notifyListeners();
+  }
+
+  Future<String> _resolveDefaultDeviceName() async {
+    if (Platform.isAndroid) {
+      final model = await _backgroundBridge.getDeviceModel();
+      if (model != null) {
+        final cleaned = sanitizeDeviceName(model);
+        if (cleaned.isNotEmpty) return cleaned;
+      }
+    }
+    return _guessDeviceName();
+  }
+
   String _guessDeviceName() {
     try {
-      return Platform.localHostname.isNotEmpty
-          ? Platform.localHostname
-          : 'SwarmDrop device';
-    } catch (_) {
-      return 'SwarmDrop device';
-    }
+      final host = sanitizeDeviceName(Platform.localHostname);
+      if (host.isNotEmpty) {
+        if (Platform.isAndroid && host.toLowerCase() == 'localhost') {
+          return 'Android device';
+        }
+        return host;
+      }
+    } catch (_) {}
+    return Platform.isAndroid ? 'Android device' : 'SwarmDrop device';
   }
 
   final Map<String, Timer> _failedStatusTimers = {};

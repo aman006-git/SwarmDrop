@@ -17,7 +17,7 @@ class DiscoveryService {
   static const Duration announceInterval = Duration(milliseconds: 1000);
 
   final String deviceId;
-  final String deviceName;
+  String deviceName;
   final DevicePlatform platform;
   final int tcpPort;
   int fastPort;
@@ -182,6 +182,34 @@ class DiscoveryService {
       _recentPeerIps[peer.ip] = DateTime.now();
       _emit();
     }
+  }
+
+  /// Updates the cached display name for an already-discovered peer.
+  void updatePeerName(String devId, String newName) {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
+    final peer = _peers[devId];
+    if (peer != null && peer.deviceName != trimmed) {
+      _peers[devId] = PeerInfo(
+        deviceId: peer.deviceId,
+        deviceName: trimmed,
+        platform: peer.platform,
+        ip: peer.ip,
+        tcpPort: peer.tcpPort,
+        fastPort: peer.fastPort,
+        certFingerprint: peer.certFingerprint,
+        lastSeen: DateTime.now(),
+      );
+      _emit(force: true);
+    }
+  }
+
+  /// Updates the local device name and immediately re-announces on the LAN.
+  Future<void> updateLocalDeviceName(String newName) async {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty || trimmed == deviceName) return;
+    deviceName = trimmed;
+    await rebind();
   }
 
   void addKnownPeer(PeerInfo peer) {

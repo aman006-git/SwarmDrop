@@ -61,4 +61,18 @@ class BackgroundPlatformBridge {
       // Safe no-op if notification permission prompt is unavailable.
     }
   }
+
+  Future<String?> getDeviceModel() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final model = await _channel.invokeMethod<String>('getDeviceModel');
+      final trimmed = model?.trim();
+      if (trimmed != null && trimmed.isNotEmpty) return trimmed;
+    } on MissingPluginException {
+      // Safe no-op in headless unit tests.
+    } catch (_) {
+      // Safe no-op if unavailable.
+    }
+    return null;
+  }
 }

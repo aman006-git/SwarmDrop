@@ -9,6 +9,7 @@ import 'package:swarmdrop/core/models/file_manifest.dart';
 import 'package:swarmdrop/core/models/peer_info.dart';
 import 'package:swarmdrop/core/models/text_snippet.dart';
 import 'package:swarmdrop/core/models/transfer_session.dart';
+import 'package:swarmdrop/core/network/discovery_service.dart';
 import 'package:swarmdrop/core/transfer/transfer_engine.dart';
 import 'package:swarmdrop/services/background_service.dart';
 import 'package:swarmdrop/services/transfer_service.dart';
@@ -373,5 +374,100 @@ void main() {
     svc.clearSelectedTargets();
     expect(svc.selectedTargetIds, isEmpty);
     expect(svc.activeSendTargets.map((p) => p.deviceId), equals(['p1', 'p2']));
+  });
+
+  test('TransferService device name sanitization, live update, and reset', () async {
+    expect(TransferService.sanitizeDeviceName('  Pixel   8 Pro  '), equals('Pixel 8 Pro'));
+    expect(TransferService.sanitizeDeviceName('   '), isEmpty);
+    final longName = 'A' * 60;
+    expect(
+      TransferService.sanitizeDeviceName(longName).length,
+      equals(TransferService.maxDeviceNameLength),
+    );
+
+    final svc = TransferService();
+    await svc.setDeviceName('  Aman Phone  ');
+    expect(svc.deviceName, equals('Aman Phone'));
+    expect(svc.hasCustomDeviceName, isTrue);
+
+    await svc.setDeviceName('   ');
+    expect(svc.hasCustomDeviceName, isFalse);
+    expect(svc.deviceName, equals(svc.defaultDeviceName));
+
+    final discovery = DiscoveryService(
+      deviceId: 'd1',
+      deviceName: 'Old Name',
+      platform: DevicePlatform.android,
+      tcpPort: 51821,
+    );
+    discovery.addKnownPeer(PeerInfo(
+      deviceId: 'p1',
+      deviceName: 'Pixel 7',
+      platform: DevicePlatform.android,
+      ip: '127.0.0.1',
+      tcpPort: 51822,
+    ));
+    final updates = <List<PeerInfo>>[];
+    final sub = discovery.peerStream.listen(updates.add);
+    discovery.updatePeerName('p1', 'Custom Pixel');
+    await pumpEventQueue();
+    expect(updates.last.single.deviceName, equals('Custom Pixel'));
+    await sub.cancel();
+  });
+
+  testWidgets('EditDeviceNameDialog saves, resets, and cancels cleanly',
+      (tester) async {
+    String? result = 'sentinel';
+    String currentName = 'Pixel 8';
+    const defaultName = 'Pixel 8';
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StatefulBuilder(
+          builder: (context, setState) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () async {
+                result = await showDialog<String>(
+                  context: context,
+                  builder: (_) => EditDeviceNameDialog(
+                    currentName: currentName,
+                    defaultName: defaultName,
+                  ),
+                );
+              },
+              child: const Text('Rename'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    // 1. Save custom name
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '  Aman Pixel  ');
+    await tester.pump();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result, equals('Aman Pixel'));
+    expect(tester.takeException(), isNull);
+
+    // 2. Reset to default when custom name differs from default
+    currentName = 'Aman Pixel';
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Reset to default'));
+    await tester.pumpAndSettle();
+    expect(result, equals(''));
+    expect(tester.takeException(), isNull);
+
+    // 3. Cancel cleanly
+    result = 'sentinel';
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(result, isNull);
+    expect(tester.takeException(), isNull);
   });
 }

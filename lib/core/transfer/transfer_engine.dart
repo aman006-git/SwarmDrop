@@ -60,7 +60,7 @@ class _PeerTurnState {
 /// transfers, each keyed by [FileManifest.transferId].
 class TransferEngine {
   final String deviceId;
-  final String deviceName;
+  String deviceName;
   final DevicePlatform platform;
 
   final PeerConnectionServer server = PeerConnectionServer();
@@ -121,6 +121,17 @@ class TransferEngine {
 
   String get certFingerprint => _tlsIdentity?.fingerprint ?? '';
   int get advertisedFastPort => encryptFileTransfers ? 0 : server.fastPort;
+
+  void updateDeviceName(String newName) {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return;
+    deviceName = trimmed;
+    for (final session in _sessions.values) {
+      if (session.peerNames.containsKey(deviceId)) {
+        session.peerNames[deviceId] = trimmed;
+      }
+    }
+  }
 
   TransferEngine({
     required this.deviceId,

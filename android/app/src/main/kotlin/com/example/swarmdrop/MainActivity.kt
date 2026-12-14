@@ -52,6 +52,10 @@ class MainActivity : FlutterActivity() {
                     requestNotificationPermissionIfNeeded()
                     result.success(null)
                 }
+                "getDeviceModel" -> {
+                    val model = Build.MODEL?.trim() ?: ""
+                    result.success(model)
+                }
                 else -> result.notImplemented()
             }
         }

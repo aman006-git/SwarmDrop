@@ -889,43 +889,59 @@ class _HomeScreenState extends State<HomeScreen> {
                 padding: const EdgeInsets.only(right: 16),
                 child: Center(
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 180),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 5),
-                      decoration: BoxDecoration(
+                    constraints: const BoxConstraints(maxWidth: 196),
+                    child: Tooltip(
+                      message: 'Edit device name',
+                      child: Material(
                         color: AppTheme.surfaceAlt,
                         borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: AppTheme.border,
-                          width: 1,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: const BoxDecoration(
-                              color: AppTheme.success,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(
-                              svc.deviceName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: AppTheme.textPrimary,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(20),
+                          onTap: () => _editDeviceName(svc),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 5),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(20),
+                              border: Border.all(
+                                color: AppTheme.border,
+                                width: 1,
                               ),
                             ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 6,
+                                  height: 6,
+                                  decoration: const BoxDecoration(
+                                    color: AppTheme.success,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    svc.deviceName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: AppTheme.textPrimary,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 5),
+                                const Icon(
+                                  Icons.edit_outlined,
+                                  size: 12.5,
+                                  color: AppTheme.textMuted,
+                                ),
+                              ],
+                            ),
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -1562,6 +1578,18 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _editDeviceName(TransferService svc) async {
+    final result = await showDialog<String>(
+      context: context,
+      builder: (_) => EditDeviceNameDialog(
+        currentName: svc.deviceName,
+        defaultName: svc.defaultDeviceName,
+      ),
+    );
+    if (result == null) return;
+    await svc.setDeviceName(result.isEmpty ? null : result);
+  }
+
   void _showBackgroundSettingsSheet(TransferService svc) {
     final upd = Provider.of<UpdateService?>(context, listen: false);
     showModalBottomSheet<void>(
@@ -1604,6 +1632,28 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     const SizedBox(height: 10),
                     const Divider(),
+                    ListTile(
+                      leading: const Icon(
+                        Icons.badge_outlined,
+                        color: AppTheme.accentLight,
+                      ),
+                      title: const Text('Device Name'),
+                      subtitle: Text(
+                        svc.hasCustomDeviceName
+                            ? '${svc.deviceName} · Default: ${svc.defaultDeviceName}'
+                            : '${svc.deviceName} (default)',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      trailing: const Icon(
+                        Icons.edit_outlined,
+                        size: 18,
+                        color: AppTheme.textSecondary,
+                      ),
+                      onTap: () async {
+                        await _editDeviceName(svc);
+                        if (ctx.mounted) setSheetState(() {});
+                      },
+                    ),
                     SwitchListTile(
                       secondary: Icon(
                         isWin
@@ -2435,6 +2485,154 @@ class _SendTextDialogState extends State<SendTextDialog> {
             Navigator.pop(context, text);
           },
           child: const Text('Send Text'),
+        ),
+      ],
+    );
+  }
+}
+
+class EditDeviceNameDialog extends StatefulWidget {
+  final String currentName;
+  final String defaultName;
+
+  const EditDeviceNameDialog({
+    super.key,
+    required this.currentName,
+    required this.defaultName,
+  });
+
+  @override
+  State<EditDeviceNameDialog> createState() => _EditDeviceNameDialogState();
+}
+
+class _EditDeviceNameDialogState extends State<EditDeviceNameDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.currentName);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final cleaned = TransferService.sanitizeDeviceName(_controller.text);
+    if (cleaned.isEmpty) return;
+    FocusScope.of(context).unfocus();
+    Navigator.pop(context, cleaned);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: AppTheme.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: const BorderSide(color: AppTheme.border),
+      ),
+      title: const Row(
+        children: [
+          Icon(Icons.badge_outlined, color: AppTheme.accentLight, size: 20),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Device Name',
+              style: TextStyle(fontSize: 16),
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 360,
+        child: ValueListenableBuilder<TextEditingValue>(
+          valueListenable: _controller,
+          builder: (context, value, _) {
+            final trimmed = TransferService.sanitizeDeviceName(value.text);
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: _controller,
+                  maxLength: TransferService.maxDeviceNameLength,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.words,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => _save(),
+                  style: const TextStyle(
+                    color: AppTheme.textPrimary,
+                    fontSize: 14,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: widget.defaultName,
+                    hintStyle: const TextStyle(color: AppTheme.textMuted),
+                    helperText:
+                        'Shown to nearby devices on Wi-Fi (Default: ${widget.defaultName})',
+                    helperMaxLines: 2,
+                    helperStyle: const TextStyle(
+                      color: AppTheme.textMuted,
+                      fontSize: 11.5,
+                    ),
+                    filled: true,
+                    fillColor: AppTheme.surfaceAlt,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: const BorderSide(color: AppTheme.border),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: const BorderSide(color: AppTheme.border),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: const BorderSide(color: AppTheme.accent),
+                    ),
+                  ),
+                ),
+                if (trimmed.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 4),
+                    child: Text(
+                      'Enter a non-empty device name or tap Reset.',
+                      style: TextStyle(color: AppTheme.warning, fontSize: 11.5),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+      actions: [
+        if (widget.currentName != widget.defaultName)
+          TextButton(
+            onPressed: () {
+              FocusScope.of(context).unfocus();
+              Navigator.pop(context, '');
+            },
+            child: const Text('Reset to default'),
+          ),
+        TextButton(
+          onPressed: () {
+            FocusScope.of(context).unfocus();
+            Navigator.pop(context);
+          },
+          child: const Text('Cancel'),
+        ),
+        ValueListenableBuilder<TextEditingValue>(
+          valueListenable: _controller,
+          builder: (context, value, _) {
+            final valid =
+                TransferService.sanitizeDeviceName(value.text).isNotEmpty;
+            return ElevatedButton(
+              onPressed: valid ? _save : null,
+              child: const Text('Save'),
+            );
+          },
         ),
       ],
     );
